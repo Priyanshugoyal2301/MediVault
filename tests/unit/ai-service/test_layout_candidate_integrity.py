@@ -83,8 +83,10 @@ def test_pipe_header_single_delimiter_required_empty_cell_not_collapsed():
                "| Calcium | 2025-07-02 | | mg/dL | 8.0-10.0 |\n"
                "| Sodium | 2025-07-03 | 140 | | 130-150 |\n"
                "| Urea | 2025-07-04 | 28 | mg/dL | 15-40 |")
-    assert [v.test_name for v in rows] == ["Potassium","Urea"]
-    assert rows[1].date_of_test == "2025-07-04"
+    assert [v.test_name for v in rows] == ["Potassium","Calcium","Sodium","Urea"]
+    assert rows[-1].date_of_test == "2025-07-04"
+    assert all(v.value_numeric is None and v.unit is None and v.date_of_test is None
+               and v.review_reason == "ambiguous_or_empty_pipe_cells" for v in rows[1:3])
 
 
 def test_partial_or_headerless_date_column_cannot_become_numeric_prefix():
@@ -134,7 +136,7 @@ def test_actual_parse_route_never_guesses_absent_unit(monkeypatch,tmp_path):
     def normalize_unit(name,unit):
         normalizer_calls.append((name,unit))
         return unit if unit else "INVENTED"
-    parser=RegexDocumentParser(ocr=FictionalText("Albumin 3.8\nCreatinine 0.9 mg/dL (0.5-1.2)"))
+    parser=RegexDocumentParser(ocr=FictionalText("Albumin 3.8\nCreatinine 0.9 mg/dL (0.5-1.2)\nSodium 139 NA 135-145"))
     monkeypatch.setattr(route,"get_product_document_parser",lambda:parser)
     monkeypatch.setattr(route,"get_quality_checker",lambda:SimpleNamespace(check=lambda *_:SimpleNamespace(ok=True)))
     monkeypatch.setattr(route,"get_normalizer",lambda:SimpleNamespace(normalize_test_name=lambda n:n,normalize_unit=normalize_unit))
@@ -151,4 +153,43 @@ def test_actual_parse_route_never_guesses_absent_unit(monkeypatch,tmp_path):
         assert rows[0]["unit"] is rows[0]["value_numeric"] is None
         assert rows[0]["value_text"]=="3.8" and rows[0]["review_reason"]=="missing_unit"
         assert rows[1]["unit"]=="mg/dL" and rows[1]["value_numeric"]==0.9
+        assert rows[2]["unit"] is rows[2]["value_numeric"] is None
+        assert rows[2]["value_text"]=="139" and rows[2]["review_reason"]=="missing_unit"
     assert normalizer_calls==[("Creatinine","mg/dL")]
+
+
+@pytest.mark.parametrize("line", [
+    "| Sodium | | 139 | mmol/L | 135-145 |",
+    "| Sodium | 139 | | 135-145 |",
+    "| Sodium | 139 | mmol/L | 135-145 | EXTRA |",
+    "| Sodium | 139 | mmol/L |",
+    "Sodium || 139 | mmol/L | 135-145",
+])
+def test_ordinary_explicit_ambiguous_pipe_columns_remain_unresolved(line):
+    row,=parse("Measurement Result Unit Interval\n"+line)
+    assert row.test_name=="Sodium"
+    assert row.value_numeric is row.value_text is row.unit is None
+    assert row.reference_range_low is row.reference_range_high is None
+    assert row.review_reason=="ambiguous_or_empty_pipe_cells"
+    assert row.source_row==line
+
+
+@pytest.mark.parametrize("placeholder", ["H","L","N","Normal","NA","N/A","unknown","nil","none"])
+def test_status_or_missing_token_not_an_observed_unit(placeholder):
+    row,=parse(f"Albumin 4.2 {placeholder} 3-5")
+    assert row.value_numeric is None and row.unit is None
+    assert row.value_text=="4.2" and row.review_reason=="missing_unit"
+    assert placeholder in row.source_row
+
+
+def test_dated_placeholder_is_not_a_unit_but_explicit_date_remains():
+    row,=parse("Measurement Test date Result Unit Interval\nSodium 2025-07-02 139 NA 135-145")
+    assert row.value_numeric is None and row.unit is None
+    assert row.value_text=="139" and row.review_reason=="missing_unit"
+    assert row.date_of_test=="2025-07-02"
+
+
+def test_valid_explicit_pipe_rows_still_extract_literal_values():
+    row,=parse("Measurement Result Unit Interval\n| Sodium | 139 | mmol/L | 135-145 |")
+    assert row.value_numeric==Decimal("139") and row.unit=="mmol/L"
+    assert row.reference_range_low==Decimal("135")

@@ -18,6 +18,7 @@ from ..core.config import Settings, get_settings
 from ..core.internal_auth import require_internal_key, resolve_safe_storage_path
 from ..core.registry import get_product_document_parser, get_normalizer, get_quality_checker
 from ..explainer.explainer import explain
+from ..parsers.report_parser import is_observed_unit
 from packages.shared_utils.document_storage import S3DocumentStore
 
 logger = get_logger(__name__)
@@ -183,7 +184,7 @@ async def parse_report(
             canonical = raw_name
         # Missing OCR units stay missing; canonical defaults would be
         # an invented transcription rather than observed source evidence.
-        if pv.unit is None or not pv.unit.strip():
+        if not is_observed_unit(pv.unit):
             unit = None
             review_reason = review_reason or "missing_unit"
         else:

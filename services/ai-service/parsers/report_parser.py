@@ -147,6 +147,35 @@ class ParsedValue:
         }
 
 
+# Report status/missing markers are not observed laboratory units.
+_UNIT_PLACEHOLDERS = frozenset({
+    "h", "l", "n", "high", "low", "normal", "abnormal",
+    "na", "n/a", "n.a.", "unknown", "none", "nil", "null", "not",
+    "-", "--", "–", "—",
+})
+
+
+def is_observed_unit(raw: str | None) -> bool:
+    return isinstance(raw, str) and bool(raw.strip()) and raw.strip().casefold() not in _UNIT_PLACEHOLDERS
+
+
+def _invalid_pipe_columns(line: str, expected: int) -> bool:
+    """Explicit tables preserve empty cells, not whitespace-like separators."""
+    if "|" not in line:
+        return False
+    if re.search(r"\|[ \t]*\|", line):
+        return True
+    cells = [cell.strip() for cell in line.strip().split("|")]
+    if cells and not cells[0]:
+        cells.pop(0)
+    if cells and not cells[-1]:
+        cells.pop()
+    # One pipe may simply be a legacy label/value separator, not a table.
+    if line.count("|") <= 1 or len(cells) <= 1:
+        return False
+    return len(cells) != expected or not all(cells)
+
+
 NumberFormat = Literal["dot_only", "decimal_dot_grouped", "decimal_comma"]
 
 
@@ -243,6 +272,12 @@ class ReportParser:
                 ledger = True
             elif ledger and not line.strip():
                 pass
+            elif _invalid_pipe_columns(line, 5 if ledger else 4):
+                # A supported label may still be reviewable, but never
+                # assign any value, unit, reference or date from shifted cells.
+                for pp in ALL_PATTERNS:
+                    if pp.label_pattern.match(line):
+                        matches.append((start, pp, None, False))
             elif ledger:
                 dated = [(pp, pp.dated_pattern.match(text, start)) for pp in ALL_PATTERNS]
                 dated = [(pp, match) for pp, match in dated if match is not None]
@@ -259,8 +294,22 @@ class ReportParser:
                         if m is not None:
                             matches.append((start, pp, m, False))
             start += len(physical)
-        rows: list[tuple[ParsedValue, str]] = []
+        rows: list[tuple[ParsedValue, str | None]] = []
         for match_start, pp, match, is_dated in matches:
+            if match is None:
+                line_end = text.find("\n", match_start)
+                if line_end < 0:
+                    line_end = len(text)
+                line_text = text[match_start:line_end]
+                rows.append((ParsedValue(
+                    test_name=pp.test_name, panel=pp.panel,
+                    value_numeric=None, value_text=None, unit=None,
+                    reference_range_low=None, reference_range_high=None,
+                    reference_range_text=None,
+                    source_row=line_text if len(line_text) <= 500 else None,
+                    review_reason="ambiguous_or_empty_pipe_cells",
+                ), None))
+                continue
             if is_dated:
                 row_date_str, val_str, unit_str, ref_low_str, ref_high_str = match.groups()
             else:
@@ -323,7 +372,7 @@ class ReportParser:
                 reason = "numeric_token_too_long"
             if reason is None and ref_text is not None and (low is None or high is None):
                 reason = "ambiguous_reference_range"
-            if unit_str is None or not unit_str.strip():
+            if not is_observed_unit(unit_str):
                 unit_str = None
                 val_numeric = None
                 reason = reason or "missing_unit"
@@ -395,7 +444,7 @@ class ReportParser:
         for i in conflicting:
             row, raw = rows[i]
             row.value_numeric = None
-            row.value_text = raw if len(raw) <= 200 else None
+            row.value_text = raw if raw is not None and len(raw) <= 200 else None
             row.review_reason = "conflicting_repeated_measurement"
         results = [row for row, _ in rows]
         return results
