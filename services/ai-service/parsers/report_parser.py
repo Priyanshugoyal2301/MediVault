@@ -29,6 +29,7 @@ from .dates import (
     extract_line_observation_date,
 )
 from .patterns import ALL_PATTERNS, LEDGER_HEADER, LEDGER_LIKE
+from .page_blocks import ExplicitBlock, possible_block_start, scan_page_blocks
 
 _DATE_LABEL = r"(?:sample collection date|specimen collection date|collection date|sample date|specimen date|sample collected on|specimen collected on|test date|date of test|tested(?: on)?|observation date|date of observation|report date|result date|analysis date)"
 # Header-only label vocabulary. Observation-row date parsing remains separate.
@@ -212,9 +213,8 @@ def _to_decimal(raw: str | None, number_format: NumberFormat = "dot_only") -> De
 class ParsedDocument:
     """Request-local draft rows and optional physical extraction sidecar.
 
-    Rows are still parsed with the legacy flat grammar; no page assignment
-    is asserted for them. The sidecar must be used explicitly by any future
-    page-bounded layout implementation.
+    Ordinary rows and explicit page-bounded blocks are unverified drafts;
+    no page assignment or authenticity is asserted for the rows.
     """
     values: tuple[ParsedValue, ...]
     pages: DocumentText | None
@@ -227,7 +227,7 @@ class ReportParser:
         self.last_document_date: DateCandidate | None = None
 
     def parse(self, file_bytes: bytes, mime_type: str) -> list[ParsedValue]:
-        """Compatibility API: flat grammar and the existing list of draft rows."""
+        """Compatibility API: existing list of draft rows, optional bounded layouts."""
         return list(self.parse_with_pages(file_bytes, mime_type).values)
 
     def parse_with_pages(self, file_bytes: bytes, mime_type: str) -> ParsedDocument:
@@ -261,9 +261,14 @@ class ReportParser:
         else:
             raw_text = self._ocr.extract_text(file_bytes, mime_type)
         cleaned = self._clean_text(raw_text)
-        doc_date = self._document_header_date(cleaned)
+        doc_date = self._document_header_date(cleaned if pages is None else self._ordinary_header_prefix(pages))
         self.last_document_date = doc_date
-        values = self._extract_values(cleaned, doc_date=doc_date)
+        if pages is None:
+            values = self._extract_values(cleaned, doc_date=doc_date)
+        else:
+            masked, extra_rows, page_breaks = self._page_layout(pages)
+            values = self._extract_values(masked, doc_date=doc_date, extra_rows=extra_rows,
+                                          page_breaks=page_breaks, infer_document_date=False)
         logger.info("Parser extracted %d values from report", len(values))
         return ParsedDocument(tuple(values), pages)
 
@@ -292,10 +297,94 @@ class ReportParser:
                 header.extend(candidates)
         return _unambiguous_ranked_date(header)
 
+    def _ordinary_header_prefix(self, document: DocumentText) -> str:
+        # A block-local Test Date must never become an ordinary row's
+        # document-global fallback, even when the block is malformed.
+        lines = []
+        for page in document.pages:
+            for line in re.split(r"\r\n|[\r\n\f]", page.text):
+                if possible_block_start(line):
+                    return self._clean_text("\n".join(lines))
+                lines.append(line)
+        return self._clean_text("\n".join(lines))
+
+    def _block_rows(self, block: ExplicitBlock) -> list[tuple[ParsedValue, str | None]]:
+        # Literal cell grammar only. No normalization across source cells or
+        # inference of missing/ambiguous values, units, ranges or dates.
+        date_iso = None
+        date_reason = None
+        if block.date_text is not None:
+            syntax = (re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", block.date_text)
+                      or re.fullmatch(r"[0-9]{1,2}([/.-])[0-9]{1,2}\1[0-9]{4}", block.date_text))
+            date = parse_date_string(block.date_text) if syntax else None
+            if date is None:
+                date_reason = "invalid_explicit_block_date"
+            else:
+                date_iso = date.isoformat()
+        invalid = date_reason is not None
+        rows = []
+        for cell in block.cells:
+            numeric = _to_decimal(cell.value, self._number_format)
+            unit = cell.unit if (
+                len(cell.unit) <= 100
+                and re.fullmatch(r"[A-Za-zµμ/%][\w/%µμ]*", cell.unit)
+                and is_observed_unit(cell.unit)
+                and not (len(cell.unit)>1 and cell.unit[0].casefold() in {"e","x","/"} and cell.unit[1].isnumeric())
+            ) else None
+            interval = re.fullmatch(
+                r"([\[(]?)[ \t]*([0-9][0-9.,]*)[ \t]*(?:-|–|to)[ \t]*([0-9][0-9.,]*)[ \t]*([\])]?)",
+                cell.interval, re.IGNORECASE,
+            )
+            low=high=None
+            if len(cell.interval) <= 200 and interval and (interval[1],interval[4]) in {("",""),("(",")"),("[","]")}:
+                low=_to_decimal(interval[2], self._number_format)
+                high=_to_decimal(interval[3], self._number_format)
+                if low is None or high is None or low>high:
+                    low=high=None
+            if numeric is None or unit is None or low is None or high is None:
+                invalid=True
+            rows.append((ParsedValue(
+                test_name=cell.pattern.test_name, panel=cell.pattern.panel,
+                value_numeric=numeric, value_text=None, unit=unit,
+                reference_range_low=low, reference_range_high=high,
+                reference_range_text=cell.interval if len(cell.interval)<=200 else None,
+                date_of_test=date_iso, date_type="test" if date_iso else None,
+                date_confidence=CONFIDENCE_BY_TYPE[SemanticDateType.TEST] if date_iso else None,
+                source_row=block.raw_source,
+            ), cell.value if len(cell.value)<=200 else None))
+        # A block is one layout hypothesis. One invalid cell must not produce
+        # a mixture of inferred numeric values and unresolved neighbours.
+        if invalid:
+            for row,raw in rows:
+                row.value_numeric=None
+                row.value_text=raw
+                row.review_reason=date_reason or "ambiguous_block_cells"
+        return rows
+
+    def _page_layout(self, document: DocumentText):
+        pieces = []
+        extra_rows = []
+        breaks = set()
+        offset = 0
+        for page in document.pages:
+            breaks.add(offset)
+            lines = self._clean_text(page.text).split("\n")
+            for block in scan_page_blocks(page):
+                # Ordinary grammar must not inspect a consumed block row.
+                # Internal boundary text is never surfaced as source evidence.
+                lines[block.start_line:block.end_line] = ["[internal block boundary]"] + [""]*(block.end_line-block.start_line-1)
+                position=offset+sum(len(line)+1 for line in lines[:block.start_line])
+                extra_rows.extend((position,row,raw) for row,raw in self._block_rows(block))
+            piece="\n".join(lines)
+            pieces.append(piece)
+            offset += len(piece)+1
+        return "\n".join(pieces), extra_rows, breaks
+
     def _extract_values(
-        self, text: str, doc_date: DateCandidate | None = None
+        self, text: str, doc_date: DateCandidate | None = None, *,
+        extra_rows=(), page_breaks=frozenset(), infer_document_date: bool = True,
     ) -> list[ParsedValue]:
-        if doc_date is None:
+        if doc_date is None and infer_document_date:
             doc_date = self._document_header_date(text)
 
         # Header context is explicit and local. No cross-line value joins.
@@ -305,6 +394,8 @@ class ReportParser:
         ledger = False
         start = 0
         for physical in text.splitlines(keepends=True):
+            if start in page_breaks:
+                ledger = False
             line = physical.removesuffix("\n")
             if LEDGER_HEADER.fullmatch(line):
                 ledger = True
@@ -339,14 +430,14 @@ class ReportParser:
                         if m is not None:
                             matches.append((start, pp, m, False))
             start += len(physical)
-        rows: list[tuple[ParsedValue, str | None]] = []
+        positioned = list(extra_rows)
         for match_start, pp, match, is_dated in matches:
             if match is None:
                 line_end = text.find("\n", match_start)
                 if line_end < 0:
                     line_end = len(text)
                 line_text = text[match_start:line_end]
-                rows.append((ParsedValue(
+                positioned.append((match_start, ParsedValue(
                     test_name=pp.test_name, panel=pp.panel,
                     value_numeric=None, value_text=None, unit=None,
                     reference_range_low=None, reference_range_high=None,
@@ -447,7 +538,7 @@ class ReportParser:
                 else str(chosen_date.date_type) if chosen_date else None
             )
             date_conf = chosen_date.confidence if chosen_date else None
-            rows.append((ParsedValue(
+            positioned.append((match_start, ParsedValue(
                 test_name=pp.test_name,
                 panel=pp.panel,
                 value_numeric=val_numeric,
@@ -463,6 +554,9 @@ class ReportParser:
                 review_reason=reason,
             ), val_str))
 
+        # Stable physical order (including explicit column order at the
+        # same block position), then one shared contradiction pass.
+        rows = [(row,raw) for _,row,raw in sorted(positioned,key=lambda entry:entry[0])]
         # Preserve all physical rows. Contradictions on the same or unknown
         # observation date cannot safely select a numeric value. Compare before
         # clearing any candidate, so every conflicting row is retained.
