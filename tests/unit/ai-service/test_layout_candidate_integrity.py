@@ -174,7 +174,7 @@ def test_ordinary_explicit_ambiguous_pipe_columns_remain_unresolved(line):
     assert row.source_row==line
 
 
-@pytest.mark.parametrize("placeholder", ["H","L","N","Normal","NA","N/A","unknown","nil","none"])
+@pytest.mark.parametrize("placeholder", ["H","L","N","Normal","NA","N/A","unknown","nil","none","/"])
 def test_status_or_missing_token_not_an_observed_unit(placeholder):
     row,=parse(f"Albumin 4.2 {placeholder} 3-5")
     assert row.value_numeric is None and row.unit is None
@@ -193,3 +193,16 @@ def test_valid_explicit_pipe_rows_still_extract_literal_values():
     row,=parse("Measurement Result Unit Interval\n| Sodium | 139 | mmol/L | 135-145 |")
     assert row.value_numeric==Decimal("139") and row.unit=="mmol/L"
     assert row.reference_range_low==Decimal("135")
+
+
+
+def test_mixed_date_separators_are_not_an_explicit_valid_ledger_date():
+    row,=parse("Measurement Test date Result Unit Interval\nUrea 03/04-2025 31 mg/dL 15-40")
+    assert row.date_of_test is None and row.value_numeric is None
+    assert row.review_reason=="invalid_explicit_date" and row.value_text=="31"
+    assert "03/04-2025" in row.source_row
+
+
+def test_slash_analyte_unit_token_preserved_when_complete():
+    row,=parse("WBC 7100 /uL 4000-10000")
+    assert row.value_numeric==Decimal("7100") and row.unit=="/uL"

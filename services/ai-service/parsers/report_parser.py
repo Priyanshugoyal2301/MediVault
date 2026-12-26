@@ -151,7 +151,7 @@ class ParsedValue:
 _UNIT_PLACEHOLDERS = frozenset({
     "h", "l", "n", "high", "low", "normal", "abnormal",
     "na", "n/a", "n.a.", "unknown", "none", "nil", "null", "not",
-    "-", "--", "–", "—",
+    "-", "--", "–", "—", "/",
 })
 
 
@@ -377,7 +377,11 @@ class ReportParser:
                 val_numeric = None
                 reason = reason or "missing_unit"
             if row_date_str is not None:
-                row_date = parse_date_string(row_date_str)
+                consistent_date_syntax = (
+                    re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", row_date_str)
+                    or re.fullmatch(r"[0-9]{1,2}([/.-])[0-9]{1,2}\1[0-9]{4}", row_date_str)
+                )
+                row_date = parse_date_string(row_date_str) if consistent_date_syntax else None
                 if row_date is None:
                     chosen_date = None
                     val_numeric = None
