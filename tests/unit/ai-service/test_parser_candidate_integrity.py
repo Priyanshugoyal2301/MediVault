@@ -135,11 +135,76 @@ def test_authenticated_parse_route_preserves_unresolved_draft_metadata(monkeypat
         # The result carries no assertion of a verified timeline or diagnosis.
         assert row["status"] == "unknown"
         assert row["source_provenance"].endswith("requires review")
+        assert response.json()["report_date"] is None
+        assert response.json()["date_of_test"] is None
+        dated_parser = RegexDocumentParser(ocr=TextOnly(
+            "WBC: 7100 /uL Test Date: 15/03/2024\nTSH: 2.4 uIU/mL"))
+        monkeypatch.setattr(route, "get_product_document_parser", lambda: dated_parser)
+        dated = client.post("/parse",json=request,headers={"X-Internal-Key":key}).json()
+        assert dated["report_date"] is None and dated["date_of_test"] is None
+        assert [value["date_of_test"] for value in dated["values"]] == ["2024-03-15",None]
         from services.ai_service.parsers.report_parser import ParsedValue
-        for malformed in ["F"*501, 17]:
+        for field, malformed in [("source_row","F"*501), ("source_row",17), ("review_reason","R"*201), ("review_reason",17)]:
             bad = ParsedValue("WBC", "CBC", None, "9,100", None, None, None, None)
-            bad.source_row = malformed
+            setattr(bad, field, malformed)
             monkeypatch.setattr(route,"get_product_document_parser",lambda:SimpleNamespace(parse_as_legacy=lambda *_:[bad]))
             rejected=client.post("/parse",json=request,headers={"X-Internal-Key":key})
             assert rejected.status_code == 422
             assert rejected.json() == {"detail":{"code":"invalid_candidate_metadata"}}
+
+
+@pytest.mark.parametrize("raw", ["8×10^3/uL", "8 *10^3/uL", "8/900 /uL",
+                                "8·900 /uL", "8 e3 /uL", "8 e3", "8 /900",
+                                "8 x10", "8 900 invalid", "8;900"])
+def test_unsupported_scaled_or_grouped_token_never_yields_prefix(raw):
+    row, = parse(f"WBC : {raw}")
+    assert row.value_numeric is None
+    assert row.review_reason == "unresolved_numeric_row_tail"
+    assert raw in row.source_row
+
+
+@pytest.mark.parametrize("sep", ["\r","\r\n","\n","\f"])
+def test_physical_row_breaks_preserve_conflicts(sep):
+    out = parse(sep.join(["Hb : 13.3 g/dL (12-18)","Hb : 14.7 g/dL (12-18)"]))
+    assert len(out) == 2
+    assert [x.value_text for x in out] == ["13.3","14.7"]
+    assert all(x.value_numeric is None and x.review_reason == "conflicting_repeated_measurement" for x in out)
+
+
+@pytest.mark.parametrize("bounds", ["(0.4-4.0","(0.4-4.0]","[0.4-4.0)","0.4-4.0)"])
+def test_unbalanced_reference_delimiters_never_supply_bounds(bounds):
+    row, = parse(f"TSH : 2.1 uIU/mL {bounds}")
+    assert row.reference_range_low is row.reference_range_high is None
+    assert row.review_reason == "ambiguous_reference_range"
+
+
+def test_overlong_raw_token_preserves_unresolved_state_without_unbounded_text():
+    row, = parse(f"WBC : {'1'*600} /uL")
+    assert row.value_numeric is None and row.value_text is None
+    assert row.source_row is None and row.review_reason == "numeric_token_too_long"
+
+
+def test_comparator_and_date_tail_remain_review_only():
+    row, = parse("Total Cholesterol : 185 mg/dL (< 200) Tested: 12/01/2024")
+    assert row.value_numeric == Decimal("185")
+    assert row.reference_range_text == "(< 200)"
+    assert row.reference_range_low is row.reference_range_high is None
+    assert row.review_reason == "unsupported_reference_comparator"
+    assert row.date_of_test == "2024-01-12"
+
+
+def test_dateless_repeat_not_inferred_from_other_observation_rows():
+    out = parse("WBC: 7100 /uL Test Date: 15/03/2024\n"
+                "WBC: 8300 /uL Test Date: 16/03/2024\n"
+                "WBC: 9700 /uL")
+    assert [v.date_of_test for v in out] == ["2024-03-15","2024-03-16",None]
+    assert all(v.value_numeric is None and v.review_reason == "conflicting_repeated_measurement" for v in out)
+
+
+def test_header_fallback_only_and_invalid_explicit_row_date_never_inherits():
+    out = parse("Collection Date: 10/02/2024\n"
+                "WBC: 7300 /uL\n"
+                "TSH: 2.2 uIU/mL Test Date: 31/02/2024\n"
+                "Hb: 13.4 g/dL Test Date: 11/02/2024")
+    assert [v.date_of_test for v in out] == ["2024-02-10",None,"2024-02-11"]
+    assert out[1].value_numeric is None

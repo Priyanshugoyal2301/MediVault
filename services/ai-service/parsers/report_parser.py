@@ -24,6 +24,9 @@ from .dates import (
 )
 from .patterns import ALL_PATTERNS
 
+_DATE_LABEL = r"(?:sample collection date|specimen collection date|collection date|test date|date of test|tested(?: on)?|observation date|date of observation|report date|result date|analysis date)"
+_HEADER_DATE = re.compile(r"^[ \t]*" + _DATE_LABEL + r"[ \t]*[:=]?[ \t]*(?:[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[ \t-]+[A-Za-z]{3,9}[ \t-]+[0-9]{4})[ \t]*$", re.IGNORECASE)
+
 logger = get_logger(__name__)
 
 
@@ -105,7 +108,7 @@ class ReportParser:
         """
         raw_text = self._ocr.extract_text(file_bytes, mime_type)
         cleaned = self._clean_text(raw_text)
-        doc_date = extract_document_date(cleaned)
+        doc_date = self._document_header_date(cleaned)
         self.last_document_date = doc_date
         values = self._extract_values(cleaned, doc_date=doc_date)
         logger.info(
@@ -115,16 +118,31 @@ class ReportParser:
         return values
 
     def _clean_text(self, text: str) -> str:
+        # Preserve physical rows across Windows/legacy OCR line endings.
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
         # Normalise whitespace runs and remove zero-width chars
         text = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text)
         text = re.sub(r"[ \t]+", " ", text)
         return text
 
+    @staticmethod
+    def _document_header_date(text: str) -> DateCandidate | None:
+        # Only explicitly labelled, stand-alone header lines may provide a
+        # document date. Do not let another measurement's date leak into a
+        # dateless observation. Stop at the first recognized measurement row.
+        header = []
+        for line in text.split("\n"):
+            if any(pp.pattern.match(line) for pp in ALL_PATTERNS):
+                break
+            if _HEADER_DATE.fullmatch(line):
+                header.append(line)
+        return extract_document_date("\n".join(header)) if header else None
+
     def _extract_values(
         self, text: str, doc_date: DateCandidate | None = None
     ) -> list[ParsedValue]:
         if doc_date is None:
-            doc_date = extract_document_date(text)
+            doc_date = self._document_header_date(text)
 
         matches = sorted(
             ((match.start(), pp, match) for pp in ALL_PATTERNS for match in pp.pattern.finditer(text)),
@@ -138,7 +156,13 @@ class ReportParser:
             high = _to_decimal(ref_high_str, self._number_format)
 
             # Partial/ambiguous/inverted bounds must not imply a normal result.
-            if low is None or high is None or low > high:
+            if ref_low_str is not None and ref_high_str is not None:
+                opening = text[match.end(2) if unit_str else match.end(1):match.start(3)].strip(" |\t")
+                closing = text[match.end(4):match.end()].strip()
+                balanced = (opening, closing) in {("", ""), ("(", ")"), ("[", "]")}
+            else:
+                balanced = False
+            if not balanced or low is None or high is None or low > high:
                 low = high = None
             ref_text = f"{ref_low_str}–{ref_high_str}" if ref_low_str and ref_high_str else None
 
@@ -149,18 +173,44 @@ class ReportParser:
             reason = None
             if val_numeric is None:
                 reason = "ambiguous_or_malformed_number"
-            # Never assign a partial value from an unsupported grouped token
-            # split by whitespace (e.g. "1 200"). A remaining digit or
-            # punctuation directly after parsed fields is not a valid row tail.
-            if re.match(r"[ \t|]*[0-9.,+-]", text[match.end():line_end]):
+            # Only recognized trailing syntax is allowed after the parsed
+            # fields. Scientific/scaled notation and grouped or malformed
+            # numeric tails must not be interpreted as an ordinary prefix.
+            tail = text[match.end():line_end].strip(" |\t")
+            if unit_str and unit_str.lower() in {"test", "tested", "observation", "date", "collection"}:
+                # A date-label word is not a laboratory unit.
+                tail = (unit_str + " " + tail).strip()
+                unit_str = None
+            comparator = re.match(r"(?:\([<>]=?[ \t]*[0-9][0-9.,]*\)|[<>]=?[ \t]*[0-9][0-9.,]*)(?:[ \t]+|$)", tail)
+            if comparator and ref_text is None:
+                ref_text = comparator.group().strip()
+                tail = tail[comparator.end():].strip(" |\t")
+                if reason is None:
+                    reason = "unsupported_reference_comparator"
+            date_tail = re.fullmatch(
+                _DATE_LABEL +
+                r"[ \t]*[:=]?[ \t]*(?:[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})",
+                tail, re.IGNORECASE,
+            )
+            if tail and not (date_tail and extract_line_observation_date(tail)):
+                val_numeric = None
+                reason = "unresolved_numeric_row_tail"
+            if unit_str and re.match(r"(?:[ex][0-9]|/[0-9])", unit_str, re.IGNORECASE):
                 val_numeric = None
                 reason = "unresolved_numeric_row_tail"
             if len(line_text) > 500:
                 val_numeric = None
                 reason = "source_row_too_long"
+            if len(val_str) > 200:
+                val_numeric = None
+                reason = "numeric_token_too_long"
             if reason is None and ref_text is not None and (low is None or high is None):
                 reason = "ambiguous_reference_range"
-            chosen_date = extract_line_observation_date(line_text) or doc_date
+            if re.search(_DATE_LABEL, line_text, re.IGNORECASE):
+                # Explicit but invalid row dates must remain unknown.
+                chosen_date = extract_line_observation_date(line_text)
+            else:
+                chosen_date = doc_date
             date_iso = chosen_date.date_iso if chosen_date else None
             date_type = (
                 chosen_date.date_type.value
@@ -172,7 +222,7 @@ class ReportParser:
                 test_name=pp.test_name,
                 panel=pp.panel,
                 value_numeric=val_numeric,
-                value_text=val_str if val_numeric is None else None,
+                value_text=val_str if val_numeric is None and len(val_str) <= 200 else None,
                 unit=unit_str,
                 reference_range_low=low,
                 reference_range_high=high,
@@ -214,7 +264,7 @@ class ReportParser:
         for i in conflicting:
             row, raw = rows[i]
             row.value_numeric = None
-            row.value_text = raw
+            row.value_text = raw if len(raw) <= 200 else None
             row.review_reason = "conflicting_repeated_measurement"
         results = [row for row, _ in rows]
         return results

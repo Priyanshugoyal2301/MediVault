@@ -224,16 +224,12 @@ async def parse_report(
             )
         )
 
-    doc_date_str = None
-    for pv in parsed_values:
-        d = getattr(pv, "date_of_test", None)
-        if d:
-            doc_date_str = d
-            break
-
+    # A first observation date is not a document date. The parser already
+    # handles explicit header fallback per row; no shared mutable parser state
+    # may supply request-level dates across concurrent documents.
     return ParseResponse(
         report_id=body.report_id,
         values=output,
-        report_date=doc_date_str,
-        date_of_test=doc_date_str,
+        report_date=None,
+        date_of_test=None,
     )
