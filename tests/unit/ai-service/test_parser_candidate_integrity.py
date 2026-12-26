@@ -88,3 +88,58 @@ def test_ambiguous_or_inverted_reference_range_never_normalizes():
     assert all(x.reference_range_low is None and x.reference_range_high is None for x in out)
     assert all(x.review_reason == "ambiguous_reference_range" for x in out)
     assert out[0].reference_range_text == "4,000–11,000"
+
+
+def test_authenticated_parse_route_preserves_unresolved_draft_metadata(monkeypatch, tmp_path):
+    """Actual FastAPI route, internal auth and encrypted input; OCR text fixture."""
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from packages.shared_utils.vault_crypto import encrypt_document
+    from services.ai_service.adapters.document_parser import RegexDocumentParser
+    from services.ai_service.routers import parse as route
+
+    key = "test-only-internal-secret-at-least-thirty-two-characters"
+    storage_key = Fernet.generate_key().decode()
+    raw = b"Fictional document bytes, OCR supplied by TextOnly"
+    stored = tmp_path / "fixture.bin"
+    stored.write_bytes(encrypt_document(raw, storage_key))
+    row_text = "WBC : 9,100 /uL (4000-11000)"
+    parser = RegexDocumentParser(ocr=TextOnly(row_text))
+    monkeypatch.setattr(route, "get_product_document_parser", lambda: parser)
+    monkeypatch.setattr(route, "get_quality_checker", lambda: SimpleNamespace(check=lambda *_: SimpleNamespace(ok=True)))
+    monkeypatch.setattr(route, "get_normalizer", lambda: SimpleNamespace(
+        normalize_test_name=lambda name: name, normalize_unit=lambda _name, value: value
+    ))
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[route.get_settings] = lambda: SimpleNamespace(
+        internal_service_key=key, storage_root=tmp_path,
+        storage_backend="local", file_encryption_key=storage_key,
+    )
+    request = dict(report_id="synthetic-report", owner_id="synthetic-owner",
+        storage_path=str(stored),mime_type="image/png",expected_sha256=sha256(raw).hexdigest())
+    with TestClient(app) as client:
+        assert client.post("/parse",json=request).status_code == 401
+        response = client.post("/parse",json=request,headers={"X-Internal-Key":key})
+        assert response.status_code == 200
+        row, = response.json()["values"]
+        assert row["value_numeric"] is None
+        assert row["value_text"] == "9,100"
+        assert row["source_row"] == row_text
+        assert row["review_reason"] == "ambiguous_or_malformed_number"
+        # The result carries no assertion of a verified timeline or diagnosis.
+        assert row["status"] == "unknown"
+        assert row["source_provenance"].endswith("requires review")
+        from services.ai_service.parsers.report_parser import ParsedValue
+        for malformed in ["F"*501, 17]:
+            bad = ParsedValue("WBC", "CBC", None, "9,100", None, None, None, None)
+            bad.source_row = malformed
+            monkeypatch.setattr(route,"get_product_document_parser",lambda:SimpleNamespace(parse_as_legacy=lambda *_:[bad]))
+            rejected=client.post("/parse",json=request,headers={"X-Internal-Key":key})
+            assert rejected.status_code == 422
+            assert rejected.json() == {"detail":{"code":"invalid_candidate_metadata"}}

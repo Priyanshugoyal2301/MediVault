@@ -64,6 +64,8 @@ class ParsedValueOut(BaseModel):
     status: str
     explanation_en: str
     explanation_hi: str
+    source_row: str | None = Field(default=None, max_length=500)
+    review_reason: str | None = Field(default=None, max_length=200)
 
 
 class ParseResponse(BaseModel):
@@ -163,6 +165,13 @@ async def parse_report(
     normalizer = get_normalizer()
     output: list[ParsedValueOut] = []
     for pv in parsed_values:
+        # Optional OCR provenance remains untrusted draft metadata; reject
+        # malformed or overlong values without echoing private document text.
+        source_row = getattr(pv, "source_row", None)
+        review_reason = getattr(pv, "review_reason", None)
+        for field, limit in ((source_row, 500), (review_reason, 200)):
+            if field is not None and (not isinstance(field, str) or len(field) > limit):
+                raise HTTPException(422, detail={"code": "invalid_candidate_metadata"})
         raw_name = pv.test_name
         try:
             canonical = normalizer.normalize_test_name(raw_name)
@@ -207,6 +216,8 @@ async def parse_report(
                 explanation_hi=exp.explanation_hi,
                 analyte_canonical=canonical,
                 source_provenance="Uploaded document; automated extraction requires review",
+                source_row=source_row,
+                review_reason=review_reason,
                 date_of_test=getattr(pv, "date_of_test", None),
                 date_type=getattr(pv, "date_type", None),
                 date_confidence=getattr(pv, "date_confidence", None),

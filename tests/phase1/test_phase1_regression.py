@@ -75,7 +75,11 @@ def test_parse_response_schema_unchanged():
         "status",
         "explanation_en",
         "explanation_hi",
+        "source_row",
+        "review_reason",
     }
+    assert not ParsedValueOut.model_fields["source_row"].is_required()
+    assert not ParsedValueOut.model_fields["review_reason"].is_required()
     assert set(ParseResponse.model_fields) == {"report_id", "values"}
 
 
