@@ -31,7 +31,9 @@ def test_separately_labeled_card_exact_source(source):
     assert row.test_name=="Magnesium" and row.value_numeric==Decimal("2.15")
     assert row.unit=="mg/dL" and row.reference_range_low==Decimal("1.4")
     assert row.reference_range_high==Decimal("3.1") and row.source_row==source
-    assert row.date_of_test is None and row.review_reason is None
+    # New trusted textual page context is a draft candidate date, not verified.
+    assert row.date_of_test=="2025-01-01" and row.review_reason is None
+    assert "explicit same-page Test Date" in row.source_provenance
 
 def test_compound_fields_and_explicit_block_date():
     source=INLINE+"\n\nTest Date: 2025-03-14"

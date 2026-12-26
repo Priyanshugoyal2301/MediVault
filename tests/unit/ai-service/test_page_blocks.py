@@ -226,9 +226,9 @@ def test_split_unknown_block_has_no_later_global_date_leak():
     assert row.test_name=="Sodium" and row.date_of_test is None
 
 
-def test_valid_earlier_result_date_header_is_not_mistaken_for_block_field():
+def test_page_result_date_not_presented_as_observation_date():
     row,=parse("Result Date: 2024-09-22\nUnknown marker\nResult: 89\nTest Date: 2024-09-23\nSodium 141 mmol/L")
-    assert row.date_of_test=="2024-09-22" and row.date_type=="result"
+    assert row.date_of_test is None and row.date_type is None
 
 
 def test_formfeed_ledger_boundary_resets_only_context_fresh_header_restarts():
@@ -251,6 +251,6 @@ def test_explicit_truncated_block_opener_cannot_leak_local_date(opener):
     assert row.test_name=="Sodium" and row.date_of_test is None
 
 
-def test_test_only_notice_and_earlier_explicit_test_date_preserved():
+def test_later_unowned_date_invalidates_earlier_test_date():
     row,=parse("TEST ONLY fictional page\nTest Date: 2024-09-22\nAnalyte:\nTest Date: 2024-09-23\nSodium 141 mmol/L")
-    assert row.date_of_test=="2024-09-22" and row.date_type=="test"
+    assert row.date_of_test is None and row.date_type is None

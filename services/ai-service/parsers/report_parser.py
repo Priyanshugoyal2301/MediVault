@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from packages.shared_utils import get_logger
 
-from ..ocr.base import DocumentText, OcrBackend
+from ..ocr.base import DocumentText, OcrBackend, PageText
 from .dates import (
     DateCandidate,
     PRECEDENCE_RANKS,
@@ -96,6 +96,94 @@ def _header_line_candidates(line: str) -> list[DateCandidate] | None:
     return candidates
 
 
+# Only finite, literal panel metadata and explicit visit-token syntax.
+_PANEL_NAMES = (
+    "serum electrolytes", "serum chemistry", "electrolyte panel", "electrolytes",
+    "complete blood count", "cbc", "renal function", "renal", "liver chemistry",
+    "liver function", "lipid profile", "thyroid profile", "thyroid", "hba1c",
+    "iron studies", "muscle chemistry", "chemistry",
+)
+_PANEL_META = re.compile(
+    r"^[ \t]*Panel[ \t]*:[ \t]*(?:"+"|".join(re.escape(x) for x in _PANEL_NAMES)+
+    r")(?:[ \t]*[|;][ \t]*|[ \t]+)(?P<dates>.+)$",re.IGNORECASE,
+)
+_VISIT_META = re.compile(
+    r"^[ \t]*Visit(?:[ \t]+|[ \t]*:[ \t]*)[A-Za-z0-9][A-Za-z0-9_-]{0,31}"
+    r"[ \t]*\|[ \t]*(?P<dates>.+)$",re.IGNORECASE,
+)
+_META_OPENER = re.compile(r"^[ \t|]*(?:Panel(?=[ \t:|=]|$)|Visit(?=[ \t:|=]|$|[A-Za-z0-9_-]+(?:[ \t|:]|$)))",re.IGNORECASE)
+_OBSERVATION_HEADER_TYPES = frozenset({SemanticDateType.COLLECTION,SemanticDateType.TEST})
+
+
+def _page_date_candidates(text: str, *, mixed: bool=False) -> list[DateCandidate] | None:
+    if len(text)>200:
+        return None
+    if mixed:
+        first=_HEADER_SEGMENT.match(text.strip())
+        if first is None or first["delimiter"]!=":":
+            return None
+    candidates=_header_line_candidates(text)
+    if not candidates:
+        return None
+    # The shared legacy date parser accepts mixed numeric separators; do
+    # not silently interpret that malformed syntax in new page contexts.
+    for c in candidates:
+        raw=c.raw_match
+        if re.fullmatch(r"[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}",raw) and not re.fullmatch(r"[0-9]{1,2}([/.-])[0-9]{1,2}\1[0-9]{4}",raw):
+            return None
+    return candidates
+
+
+def _page_header_context(page: PageText, blocks: tuple[ExplicitBlock,...]) -> DateCandidate | None:
+    """One explicit collection/test header on this physical page only."""
+    raw=page.text.replace("\r\n","\n").replace("\r","\n")
+    all_lines=re.split(r"[\n\f]",raw)
+    meta_lines=[line for line in all_lines if _META_OPENER.match(line)]
+    if len(meta_lines)>1:
+        return None
+    # A form-feed is a hard context boundary, not an invented physical page.
+    prefix_lines=raw.split("\f",1)[0].split("\n")
+    candidates=[]
+    seen_meta=False
+    prefix_end=len(prefix_lines)
+    for i,line in enumerate(prefix_lines):
+        if possible_block_start(line) or LEDGER_HEADER.fullmatch(line) or any(pp.pattern.match(line) for pp in ALL_PATTERNS):
+            prefix_end=i
+            break
+        if _META_OPENER.match(line):
+            match=_PANEL_META.fullmatch(line) or _VISIT_META.fullmatch(line)
+            selected=_page_date_candidates(match["dates"],mixed=True) if match and len(line)<=200 else None
+            if not selected or not any(c.date_type in _OBSERVATION_HEADER_TYPES for c in selected):
+                return None
+            candidates.extend(selected)
+            seen_meta=True
+        elif _HEADER_PREFIX.match(line.lstrip()):
+            selected=_page_date_candidates(line)
+            if not selected:
+                return None
+            candidates.extend(selected)
+    # A section opener later in the page, even malformed, prevents assigning
+    # a single context to earlier/later observations.
+    if meta_lines and not seen_meta:
+        return None
+    # A later explicit observation-date header not owned by a validated
+    # block may start an unlabeled section. Do not transfer either date.
+    own_date_lines={block.end_line-1 for block in blocks if block.date_text is not None}
+    for i in range(prefix_end,len(prefix_lines)):
+        line=prefix_lines[i]
+        match=_HEADER_PREFIX.match(line.lstrip())
+        if match and _HEADER_TYPES[match.group().lower()] in _OBSERVATION_HEADER_TYPES and i not in own_date_lines:
+            return None
+    return _unambiguous_ranked_date([c for c in candidates if c.date_type in _OBSERVATION_HEADER_TYPES])
+
+
+def _page_date_provenance(candidate: DateCandidate) -> str:
+    # Only finite semantic label and literal date; never section identifier,
+    # subject identity, guessed location or authenticated provenance.
+    return ("Uploaded document; automated extraction requires review; "
+            f"draft date from explicit same-page {candidate.label_text}: {candidate.raw_match}")
+
+
 def _unambiguous_ranked_date(candidates: list[DateCandidate]) -> DateCandidate | None:
     if not candidates:
         return None
@@ -130,6 +218,7 @@ class ParsedValue:
     date_confidence: float | None = None
     source_row: str | None = None
     review_reason: str | None = None
+    source_provenance: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +235,7 @@ class ParsedValue:
             "date_confidence": self.date_confidence,
             "source_row": self.source_row,
             "review_reason": self.review_reason,
+            "source_provenance": self.source_provenance,
         }
 
 
@@ -261,14 +351,17 @@ class ReportParser:
         else:
             raw_text = self._ocr.extract_text(file_bytes, mime_type)
         cleaned = self._clean_text(raw_text)
-        doc_date = self._document_header_date(cleaned if pages is None else self._ordinary_header_prefix(pages))
-        self.last_document_date = doc_date
         if pages is None:
+            doc_date = self._document_header_date(cleaned)
+            self.last_document_date = doc_date
             values = self._extract_values(cleaned, doc_date=doc_date)
         else:
-            masked, extra_rows, page_breaks = self._page_layout(pages)
-            values = self._extract_values(masked, doc_date=doc_date, extra_rows=extra_rows,
-                                          page_breaks=page_breaks, infer_document_date=False)
+            # Never reuse an aggregate date across physical pages/requests.
+            self.last_document_date = None
+            masked, extra_rows, page_breaks, page_contexts = self._page_layout(pages)
+            values = self._extract_values(masked, extra_rows=extra_rows,
+                                          page_breaks=page_breaks, page_contexts=page_contexts,
+                                          infer_document_date=False)
         logger.info("Parser extracted %d values from report", len(values))
         return ParsedDocument(tuple(values), pages)
 
@@ -297,23 +390,7 @@ class ReportParser:
                 header.extend(candidates)
         return _unambiguous_ranked_date(header)
 
-    def _ordinary_header_prefix(self, document: DocumentText) -> str:
-        # A block-local Test Date must never become an ordinary row's
-        # document-global fallback, even when the block is malformed.
-        lines = []
-        for page in document.pages:
-            parts = re.split(r"(\r\n|[\r\n\f])", page.text)
-            physical = parts[::2]
-            separators = parts[1::2]
-            for i,line in enumerate(physical):
-                if possible_block_start(line):
-                    return self._clean_text("\n".join(lines))
-                lines.append(line)
-                if i < len(separators) and separators[i] == "\f":
-                    return self._clean_text("\n".join(lines))
-        return self._clean_text("\n".join(lines))
-
-    def _block_rows(self, block: ExplicitBlock) -> list[tuple[ParsedValue, str | None]]:
+    def _block_rows(self, block: ExplicitBlock, page_date: DateCandidate | None = None) -> list[tuple[ParsedValue, str | None]]:
         # Literal cell grammar only. No normalization across source cells or
         # inference of missing/ambiguous values, units, ranges or dates.
         date_iso = None
@@ -326,6 +403,9 @@ class ReportParser:
                 date_reason = "invalid_explicit_block_date"
             else:
                 date_iso = date.isoformat()
+        chosen_date = page_date if block.explicit_labeled and block.date_text is None else None
+        if chosen_date:
+            date_iso=chosen_date.date_iso
         invalid = date_reason is not None
         rows = []
         for cell in block.cells:
@@ -353,8 +433,9 @@ class ReportParser:
                 value_numeric=numeric, value_text=None, unit=unit,
                 reference_range_low=low, reference_range_high=high,
                 reference_range_text=cell.interval if len(cell.interval)<=200 else None,
-                date_of_test=date_iso, date_type="test" if date_iso else None,
-                date_confidence=CONFIDENCE_BY_TYPE[SemanticDateType.TEST] if date_iso else None,
+                date_of_test=date_iso, date_type=(chosen_date.date_type.value if chosen_date else "test") if date_iso else None,
+                date_confidence=(chosen_date.confidence if chosen_date else CONFIDENCE_BY_TYPE[SemanticDateType.TEST]) if date_iso else None,
+                source_provenance=_page_date_provenance(chosen_date) if chosen_date else None,
                 source_row=block.raw_source,
             ), cell.value if len(cell.value)<=200 else None))
         # A block is one layout hypothesis. One invalid cell must not produce
@@ -370,19 +451,24 @@ class ReportParser:
         pieces = []
         extra_rows = []
         breaks = set()
+        contexts = {}
         offset = 0
         for page in document.pages:
             breaks.add(offset)
+            blocks=scan_page_blocks(page)
+            page_date=_page_header_context(page,blocks)
+            contexts[offset]=page_date
             lines = self._clean_text(page.text).split("\n")
-            for block in scan_page_blocks(page):
+            separators = re.split(r"(\r\n|[\r\n\f])", page.text)[1::2]
+            ff_index=next((i for i,sep in enumerate(separators) if sep=="\f"),len(lines))
+            for block in blocks:
                 # Ordinary grammar must not inspect a consumed block row.
                 # Internal boundary text is never surfaced as source evidence.
                 lines[block.start_line:block.end_line] = ["[internal block boundary]"] + [""]*(block.end_line-block.start_line-1)
                 position=offset+sum(len(line)+1 for line in lines[:block.start_line])
-                extra_rows.extend((position,row,raw) for row,raw in self._block_rows(block))
+                extra_rows.extend((position,row,raw) for row,raw in self._block_rows(block,page_date if block.start_line<=ff_index else None))
             # A raw form-feed is an internal barrier, NOT an invented
             # physical page record. Preserve its reset location after masking.
-            separators = re.split(r"(\r\n|[\r\n\f])", page.text)[1::2]
             position=offset
             for i,line in enumerate(lines):
                 position+=len(line)+1
@@ -391,11 +477,11 @@ class ReportParser:
             piece="\n".join(lines)
             pieces.append(piece)
             offset += len(piece)+1
-        return "\n".join(pieces), extra_rows, breaks
+        return "\n".join(pieces), extra_rows, breaks, contexts
 
     def _extract_values(
         self, text: str, doc_date: DateCandidate | None = None, *,
-        extra_rows=(), page_breaks=frozenset(), infer_document_date: bool = True,
+        extra_rows=(), page_breaks=frozenset(), page_contexts=None, infer_document_date: bool = True,
     ) -> list[ParsedValue]:
         if doc_date is None and infer_document_date:
             doc_date = self._document_header_date(text)
@@ -406,9 +492,14 @@ class ReportParser:
         matches = []
         ledger = False
         start = 0
+        active_context = None
+        context_by_position = {}
         for physical in text.splitlines(keepends=True):
             if start in page_breaks:
                 ledger = False
+                active_context = page_contexts.get(start) if page_contexts else None
+            if active_context is not None:
+                context_by_position[start]=active_context
             line = physical.removesuffix("\n")
             if LEDGER_HEADER.fullmatch(line):
                 ledger = True
@@ -525,6 +616,7 @@ class ReportParser:
                 unit_str = None
                 val_numeric = None
                 reason = reason or "missing_unit"
+            inherited_context = None
             if row_date_str is not None:
                 consistent_date_syntax = (
                     re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", row_date_str)
@@ -541,9 +633,14 @@ class ReportParser:
                         row_date_str, label_text="Test date column")
             elif re.search(_DATE_LABEL, line_text, re.IGNORECASE):
                 # Explicit but invalid row dates must remain unknown.
-                chosen_date = _unambiguous_explicit_date(line_text)
+                if page_contexts is None:
+                    chosen_date = _unambiguous_explicit_date(line_text)
+                else:
+                    explicit = _page_date_candidates(tail) if date_tail else None
+                    chosen_date = _unambiguous_ranked_date([c for c in explicit or [] if c.date_type in _OBSERVATION_HEADER_TYPES])
             else:
-                chosen_date = doc_date
+                inherited_context=context_by_position.get(match_start)
+                chosen_date = inherited_context if page_contexts is not None else doc_date
             date_iso = chosen_date.date_iso if chosen_date else None
             date_type = (
                 chosen_date.date_type.value
@@ -565,6 +662,7 @@ class ReportParser:
                 date_confidence=date_conf,
                 source_row=line_text if len(line_text) <= 500 else None,
                 review_reason=reason,
+                source_provenance=_page_date_provenance(inherited_context) if inherited_context else None,
             ), val_str))
 
         # Stable physical order (including explicit column order at the

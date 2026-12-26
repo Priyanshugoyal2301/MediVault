@@ -170,7 +170,8 @@ async def parse_report(
         # malformed or overlong values without echoing private document text.
         source_row = getattr(pv, "source_row", None)
         review_reason = getattr(pv, "review_reason", None)
-        for field, limit in ((source_row, 500), (review_reason, 200)):
+        source_provenance = getattr(pv, "source_provenance", None)
+        for field, limit in ((source_row, 500), (review_reason, 200), (source_provenance, 200)):
             if field is not None and (not isinstance(field, str) or len(field) > limit):
                 raise HTTPException(422, detail={"code": "invalid_candidate_metadata"})
         raw_name = pv.test_name
@@ -222,7 +223,7 @@ async def parse_report(
                 explanation_en=exp.explanation_en,
                 explanation_hi=exp.explanation_hi,
                 analyte_canonical=canonical,
-                source_provenance="Uploaded document; automated extraction requires review",
+                source_provenance=source_provenance or "Uploaded document; automated extraction requires review",
                 source_row=source_row,
                 review_reason=review_reason,
                 date_of_test=getattr(pv, "date_of_test", None),

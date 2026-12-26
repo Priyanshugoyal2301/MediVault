@@ -26,6 +26,7 @@ class ExplicitBlock:
     raw_source: str
     cells: tuple[BlockCell, ...]
     date_text: str | None = None
+    explicit_labeled: bool = False
 
 
 _FIELD = re.compile(r"^[ \t]*(?P<label>Result|Reading|Unit|Units|Reference range|Interval|Test Date)[ \t]*:[ \t]*(?P<value>.*)$",re.IGNORECASE)
@@ -238,7 +239,7 @@ def _labeled_card(lines: list[str], separators: list[str], start: int) -> Explic
     raw=_source(lines,separators,start,end)
     if len(raw)>500:
         return None
-    return ExplicitBlock(start,end,raw,(BlockCell(pattern,value,unit,interval),),date_text)
+    return ExplicitBlock(start,end,raw,(BlockCell(pattern,value,unit,interval),),date_text,True)
 
 
 def scan_page_blocks(page: PageText) -> tuple[ExplicitBlock, ...]:
