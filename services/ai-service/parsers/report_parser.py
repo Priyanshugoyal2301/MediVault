@@ -8,6 +8,7 @@ Physical rows remain separate. Conflicting repeats are preserved as unresolved
 raw candidates; no first-match substitution of a contradictory value.
 """
 
+import inspect
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -237,7 +238,17 @@ class ReportParser:
         silently retry using another OCR backend or infer physical boundaries.
         """
         absent = object()
-        extraction = getattr(self._ocr, "extract_document", absent)
+        declared = inspect.getattr_static(self._ocr, "extract_document", absent)
+        try:
+            extraction = getattr(self._ocr, "extract_document")
+        except AttributeError:
+            # getattr(default) alone would hide a declared descriptor whose
+            # accessor failed, silently pretending this is a flat backend.
+            if declared is not absent:
+                raise ValueError("Malformed page extraction interface") from None
+            extraction = absent
+        except Exception:
+            raise ValueError("Malformed page extraction interface") from None
         pages = None
         if extraction is not absent:
             if not callable(extraction):

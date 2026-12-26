@@ -64,6 +64,10 @@ class DocumentText:
             raise ValueError("Unknown page document format")
         if type(self.page_count) is not int or not 1 <= self.page_count <= 40:
             raise ValueError("Unknown or invalid physical page count")
+        # The reviewed JPEG decoder accepts JPEG, not MPO: exactly one
+        # physical frame. PNG/APNG, WebP and TIFF may contain multiple frames.
+        if self.mime_type == "image/jpeg" and self.page_count != 1:
+            raise ValueError("JPEG page count disagrees with single-frame format")
         if type(self.pages) is not tuple or len(self.pages) != self.page_count:
             raise ValueError("Page records disagree with physical count")
         chars = 0

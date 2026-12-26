@@ -239,3 +239,25 @@ def test_actual_english_fictional_page_sidecar_single_backend_pass(monkeypatch,k
     assert any("FICTIONAL QA PAGE ALPHA" in p.text for p in doc.pages)
     if kind=="tiff":
         assert not doc.pages[1].text.strip()
+
+
+
+def test_declared_descriptor_attribute_error_cannot_masquerade_as_legacy_backend():
+    class Bad:
+        @property
+        def extract_document(self):
+            raise AttributeError("private fictional accessor failure")
+        def extract_text(self,*_):
+            pytest.fail("declared broken sidecar must never retry flat")
+    with pytest.raises(ValueError,match="^Malformed page extraction interface$") as captured:
+        ReportParser(Bad()).parse_with_pages(b"fixture","image/png")
+    assert "private" not in str(captured.value)
+
+
+def test_jpeg_single_frame_coherence_preserves_supported_animation_formats():
+    records=(PageText(1,"image-frame","a"),PageText(2,"image-frame","b"))
+    with pytest.raises(ValueError,match="JPEG page count"):
+        DocumentText("image/jpeg",2,records)
+    for mime in ("image/png","image/webp","image/tiff"):
+        assert DocumentText(mime,2,records).flat_text=="a\nb"
+    assert DocumentText("image/jpeg",1,records[:1]).flat_text=="a"
