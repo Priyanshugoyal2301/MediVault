@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from packages.shared_utils import get_logger
 
-from ..ocr.base import OcrBackend
+from ..ocr.base import DocumentText, OcrBackend
 from .dates import (
     DateCandidate,
     PRECEDENCE_RANKS,
@@ -207,6 +207,18 @@ def _to_decimal(raw: str | None, number_format: NumberFormat = "dot_only") -> De
         return None
 
 
+@dataclass(frozen=True)
+class ParsedDocument:
+    """Request-local draft rows and optional physical extraction sidecar.
+
+    Rows are still parsed with the legacy flat grammar; no page assignment
+    is asserted for them. The sidecar must be used explicitly by any future
+    page-bounded layout implementation.
+    """
+    values: tuple[ParsedValue, ...]
+    pages: DocumentText | None
+
+
 class ReportParser:
     def __init__(self, ocr: OcrBackend, *, number_format: NumberFormat = "dot_only") -> None:
         self._ocr = ocr
@@ -214,20 +226,35 @@ class ReportParser:
         self.last_document_date: DateCandidate | None = None
 
     def parse(self, file_bytes: bytes, mime_type: str) -> list[ParsedValue]:
+        """Compatibility API: flat grammar and the existing list of draft rows."""
+        return list(self.parse_with_pages(file_bytes, mime_type).values)
+
+    def parse_with_pages(self, file_bytes: bytes, mime_type: str) -> ParsedDocument:
+        """One extraction, returning exact physical pages only when provided.
+
+        Legacy backends remain valid but supply no page provenance. An
+        advertised malformed or mismatched sidecar fails closed; never
+        silently retry using another OCR backend or infer physical boundaries.
         """
-        Full pipeline: OCR → clean text → extract document date → extract values.
-        Returns a (possibly empty) list of ParsedValue.
-        """
-        raw_text = self._ocr.extract_text(file_bytes, mime_type)
+        absent = object()
+        extraction = getattr(self._ocr, "extract_document", absent)
+        pages = None
+        if extraction is not absent:
+            if not callable(extraction):
+                raise ValueError("Malformed page extraction interface")
+            pages = extraction(file_bytes, mime_type)
+            if type(pages) is not DocumentText or pages.mime_type != mime_type:
+                raise ValueError("Malformed or mismatched page extraction result")
+            pages.__post_init__()
+            raw_text = pages.flat_text
+        else:
+            raw_text = self._ocr.extract_text(file_bytes, mime_type)
         cleaned = self._clean_text(raw_text)
         doc_date = self._document_header_date(cleaned)
         self.last_document_date = doc_date
         values = self._extract_values(cleaned, doc_date=doc_date)
-        logger.info(
-            "Parser extracted %d values from report",
-            len(values),
-        )
-        return values
+        logger.info("Parser extracted %d values from report", len(values))
+        return ParsedDocument(tuple(values), pages)
 
     def _clean_text(self, text: str) -> str:
         # Preserve physical rows across Windows/legacy OCR line endings.
