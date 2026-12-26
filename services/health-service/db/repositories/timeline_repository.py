@@ -28,7 +28,7 @@ class TimelineRepository(ScopedRepository[TimelineEvent]):
 
     def predicate(self, owner_id):
         from .report_repository import ReportRepository
-        reports = select(Report.id).where(ReportRepository(self._session, self.scope).predicate(owner_id))
+        reports = select(Report.id).where(ReportRepository(self._session, self.scope).clinical_predicate(owner_id))
         return TimelineEvent.source_report_id.in_(reports)
 
     async def create_event(

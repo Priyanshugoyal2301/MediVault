@@ -25,7 +25,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, CheckConstraint, Date, DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy import JSON, BigInteger, CheckConstraint, Date, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -50,6 +50,7 @@ class Report(Base):
             "parsed_status IN ('pending', 'processing', 'complete', 'failed')",
             name="reports_parsed_status_check",
         ),
+        CheckConstraint("(lab_reviewed_at IS NULL) = (lab_review IS NULL)", name="reports_lab_review_pair_check"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -58,6 +59,9 @@ class Report(Base):
     document_date: Mapped[date | None] = mapped_column(Date)
     extracted_text: Mapped[str | None] = mapped_column(Text)
     processing_note: Mapped[str | None] = mapped_column(String(500))
+    lab_drafts: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    lab_review: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    lab_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     processing_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     owner_id: Mapped[uuid.UUID] = mapped_column(

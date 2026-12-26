@@ -10,13 +10,14 @@ import uuid
 import hashlib
 import asyncio
 from typing import Annotated, Literal
-from datetime import date
-from sqlalchemy import select, update
-from ..db.models import Report
+from decimal import Decimal
+from datetime import date, datetime, UTC
+from sqlalchemy import select, update, delete
+from ..db.models import Report, ReportValue, TimelineEvent
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, Header, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.shared_utils import get_logger
@@ -31,6 +32,9 @@ from ..db.session import get_db
 from ..storage.local_storage import LocalStorage, StorageFullError, DocumentIntegrityError, encrypted_size
 from ..storage.s3_storage import S3Storage
 from ..care.storage_usage import reserve_upload
+from ..care.lab_review import LabReviewRequest, candidate, drafts, reviewed_values
+from ..care.policy import authorize, audit
+from fastapi.encoders import jsonable_encoder
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -100,6 +104,9 @@ class ReportDetailOut(ReportOut):
     values: list[ReportValueOut]
     extracted_text: str | None = None
     processing_note: str | None = None
+    lab_review_state: Literal["not_applicable", "pending_review", "reviewed", "review_unavailable"] = "not_applicable"
+    lab_source_sha256: str | None = None
+    lab_candidates: list[dict] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +164,8 @@ async def _trigger_parse(
     The upload returns 202 independently. Only the current lease may persist
     extraction results; failures remain visible and can be retried.
     """
-    from ..db.session import get_db  # local import avoids circular at module level
+    if not processing_token:
+        return
 
     try:
         headers = {}
@@ -183,6 +191,8 @@ async def _trigger_parse(
             )
             response.raise_for_status()
             parse_data = response.json()
+            if parse_data.get("report_id") != report_id:
+                raise ValueError("Extraction response report does not match")
             parsed_values: list[dict] = parse_data.get("values", [])
             doc_level_date = parse_data.get("report_date") or parse_data.get("date_of_test")
             logger.info(
@@ -196,75 +206,24 @@ async def _trigger_parse(
                 if not v.get("date_of_test") and doc_level_date:
                     v["date_of_test"] = doc_level_date
 
-        # Persist extracted values + populate timeline events
-        from datetime import date
+        # Extraction is not approval. Persist only source-linked draft candidates.
         from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-
         engine = create_async_engine(db_url, echo=False)
-        factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-        async with factory() as session:
-            report_repo = ReportRepository(session)
-            timeline_repo = TimelineRepository(session)
-
-            if processing_token:
-                current = await session.scalar(select(Report).where(Report.id == uuid.UUID(report_id)).with_for_update())
-                if current is None or str(current.processing_token) != processing_token:
-                    await engine.dispose()
+        try:
+            async with async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)() as session:
+                current = await session.scalar(select(Report).where(Report.id == uuid.UUID(report_id), Report.owner_id == uuid.UUID(owner_id)).with_for_update())
+                if (current is None or not processing_token or str(current.processing_token) != processing_token
+                        or current.parsed_status != "processing" or current.lab_reviewed_at is not None
+                        or current.content_sha256 != expected_sha256 or current.document_kind != document_kind):
                     return
                 current.extracted_text = parse_data.get("extracted_text")
                 current.processing_note = parse_data.get("processing_note")
-
-            # Save parsed values to report_values table
-            await report_repo.save_report_values(
-                owner_id=uuid.UUID(owner_id),
-                report_id=uuid.UUID(report_id),
-                parsed_values=parsed_values,
-            )
-
-            # Build timeline events from values that have a date_of_test
-            timeline_events = []
-            for v in parsed_values:
-                raw_date = v.get("date_of_test")
-                if raw_date is None:
-                    continue
-                if isinstance(raw_date, str):
-                    try:
-                        raw_date = date.fromisoformat(raw_date)
-                    except ValueError:
-                        continue
-                timeline_events.append({
-                    "test_name": v["test_name"],
-                    "date_of_test": raw_date,
-                    "value_numeric": v.get("value_numeric"),
-                    "value_text": v.get("value_text"),
-                    "unit": v.get("unit"),
-                    "analyte_canonical": v.get("analyte_canonical"),
-                    "concept_id": v.get("concept_id"),
-                    "loinc_code": v.get("loinc_code"),
-                    "reference_range_low": v.get("reference_range_low"),
-                    "reference_range_high": v.get("reference_range_high"),
-                    "flag": v.get("status"),
-                    "date_type": v.get("date_type"),
-                    "date_confidence": str(v["date_confidence"]) if v.get("date_confidence") is not None else None,
-                    "source_provenance": v.get("source_provenance"),
-                })
-
-            if timeline_events:
-                await timeline_repo.bulk_create_events(
-                    owner_id=uuid.UUID(owner_id),
-                    source_report_id=uuid.UUID(report_id),
-                    events=timeline_events,
-                )
-                logger.info(
-                    "Timeline populated: report_id=%s events=%d",
-                    report_id, len(timeline_events),
-                )
-
-            await report_repo.set_parsing_status(
-                uuid.UUID(report_id), uuid.UUID(owner_id), "complete"
-            )
-            await session.commit()
-        await engine.dispose()
+                current.lab_drafts = drafts(parsed_values) if document_kind == "report" else []
+                current.parsed_status = "complete"
+                current.parsed_at = datetime.now(UTC)
+                await session.commit()
+        finally:
+            await engine.dispose()
 
     except Exception as exc:  # noqa: BLE001
         logger.error("Parse failed for report_id=%s: %s", report_id, type(exc).__name__)
@@ -290,19 +249,19 @@ async def _trigger_parse(
 
         engine = create_async_engine(db_url, echo=False)
         factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-        async with factory() as session:
-            if processing_token:
-                current = await session.scalar(select(Report).where(Report.id == uuid.UUID(report_id)).with_for_update())
-                if current is None or str(current.processing_token) != processing_token:
-                    await engine.dispose()
+        try:
+            async with factory() as session:
+                current = await session.scalar(select(Report).where(Report.id == uuid.UUID(report_id), Report.owner_id == uuid.UUID(owner_id)).with_for_update())
+                if (current is None or not processing_token or str(current.processing_token) != processing_token
+                        or current.parsed_status != "processing" or current.lab_reviewed_at is not None
+                        or current.content_sha256 != expected_sha256 or current.document_kind != document_kind):
                     return
                 current.processing_note = note
-            repo = ReportRepository(session)
-            await repo.set_parsing_status(
-                uuid.UUID(report_id), uuid.UUID(owner_id), "failed"
-            )
-            await session.commit()
-        await engine.dispose()
+                current.parsed_status = "failed"
+                await session.commit()
+        finally:
+            await engine.dispose()
+
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +377,9 @@ async def get_report(
         # 404 for both "not found" and "belongs to another user" — no enumeration
         raise HTTPException(status_code=404, detail="Report not found")
 
-    values = await repo.get_values_for_report(report_id, owner_id)
+    stored = await repo.get_values_for_report(report_id, owner_id)
+    candidates, review_state = _review_detail(report, stored)
+    values = stored if review_state == "reviewed" else []
     return ReportDetailOut(
         id=str(report.id),
         original_filename=report.original_filename,
@@ -428,6 +389,9 @@ async def get_report(
         document_date=report.document_date.isoformat() if report.document_date else None,
         extracted_text=report.extracted_text,
         processing_note=report.processing_note,
+        lab_review_state=review_state,
+        lab_source_sha256=report.content_sha256,
+        lab_candidates=candidates,
         values=[
             ReportValueOut(
                 id=str(v.id),
@@ -446,6 +410,62 @@ async def get_report(
             for v in values
         ],
     )
+
+
+def _review_detail(report, stored):
+    if report.document_kind != "report" or report.storage_path.startswith("demo://"):
+        return [], "not_applicable"
+    if report.lab_reviewed_at is not None and report.lab_review is not None:
+        return report.lab_drafts or [], "reviewed"
+    candidates = report.lab_drafts if report.lab_drafts is not None else [candidate(row, identity=row.id) for row in stored]
+    state = "pending_review" if report.parsed_status == "complete" and report.content_sha256 and candidates else "review_unavailable"
+    return candidates, state
+
+
+@router.post("/{report_id}/lab-review")
+async def confirm_lab_review(report_id: uuid.UUID, body: LabReviewRequest,
+                             owner_id: Annotated[uuid.UUID, Depends(_get_owner_id)],
+                             db: Annotated[AsyncSession, Depends(get_db)],
+                             scope: Annotated[DocumentScope, Depends(document_scope)]):
+    # document_scope enforces document write permission for this POST; lock the
+    # exact scoped report, then validate the complete current candidate set.
+    repo = ReportRepository(db, scope)
+    report = await db.scalar(select(Report).where(Report.id == report_id, repo.predicate(owner_id)).with_for_update())
+    if report is None:
+        raise HTTPException(404, "Document not available")
+    if scope.patient_id is None:
+        raise HTTPException(409, "Create a patient profile before reviewing lab measurements")
+    patient = await authorize(db, scope.patient_id, owner_id, "documents", write=True)
+    if not (report.patient_id == scope.patient_id or (report.patient_id is None and report.owner_id == patient.account_id)):
+        raise HTTPException(404, "Document not available")
+    stored = await repo.get_values_for_report(report_id, owner_id)
+    candidates, state = _review_detail(report, stored)
+    if state != "pending_review" or body.source_sha256 != report.content_sha256:
+        raise HTTPException(409, "Lab review is unavailable, already completed, or has changed")
+    try:
+        approved = reviewed_values(body, candidates)
+    except ValueError:
+        raise HTTPException(409, "Review every current candidate exactly once") from None
+    # One DB transaction: keep original candidates and a snapshot of legacy
+    # timeline/measurement rows, replace projections only after explicit review.
+    legacy_events = (await db.scalars(select(TimelineEvent).where(TimelineEvent.source_report_id == report_id))).all()
+    def snapshot(row, model):
+        fields = {column.name: getattr(row, column.name) for column in model.__table__.columns}
+        return jsonable_encoder(fields, custom_encoder={Decimal: str})
+    legacy_snapshot = [snapshot(row, TimelineEvent) for row in legacy_events]
+    legacy_values = [snapshot(row, ReportValue) for row in stored]
+    report.lab_drafts = candidates
+    report.lab_reviewed_at = datetime.now(UTC)
+    report.lab_review = {"reviewer_id": str(owner_id), "patient_id": str(scope.patient_id), "reviewed_at": report.lab_reviewed_at.isoformat(),
+                         "source_sha256": report.content_sha256, "decisions": body.model_dump(mode="json"),
+                         "legacy_timeline": legacy_snapshot, "legacy_values": legacy_values}
+    await db.execute(delete(TimelineEvent).where(TimelineEvent.source_report_id == report_id))
+    await db.execute(delete(ReportValue).where(ReportValue.report_id == report_id))
+    await repo.save_report_values(report.owner_id, report_id, approved)
+    await TimelineRepository(db).bulk_create_events(report.owner_id, report_id, approved)
+    audit(db, scope.patient_id, owner_id, "lab.reviewed", report_id)
+    await db.flush()
+    return {"lab_review_state": "reviewed", "approved_count": len(approved), "rejected_count": len(candidates)-len(approved)}
 
 
 # ---------------------------------------------------------------------------

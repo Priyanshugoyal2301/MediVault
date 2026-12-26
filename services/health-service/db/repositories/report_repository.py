@@ -38,6 +38,9 @@ class ReportRepository(ScopedRepository[Report]):
     def predicate(self, owner_id):
         return self.scope.predicate() if self.scope else and_(Report.owner_id == owner_id, Report.patient_id.is_(None))
 
+    def clinical_predicate(self, owner_id):
+        return and_(self.predicate(owner_id), Report.lab_reviewed_at.is_not(None), Report.lab_review.is_not(None), Report.parsed_status == "complete", Report.document_kind == "report")
+
     async def get_by_id(self, record_id, owner_id):
         return await self._session.scalar(select(Report).where(Report.id == record_id, self.predicate(owner_id)))
 

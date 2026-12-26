@@ -66,7 +66,7 @@ async def _load_user_report_values(
 ) -> list[dict]:
     result = await db.execute(
         select(ReportValue)
-        .where(ReportValue.report_id.in_(select(Report.id).where(ReportRepository(db, scope).predicate(owner_id))))
+        .where(ReportValue.report_id.in_(select(Report.id).where(ReportRepository(db, scope).clinical_predicate(owner_id))))
         .order_by(ReportValue.created_at.desc())
         .limit(limit)
     )

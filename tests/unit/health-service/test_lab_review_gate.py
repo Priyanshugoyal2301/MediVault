@@ -1,0 +1,202 @@
+"""Scope, immutable evidence, and no automatic lab projection regression checks."""
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+import uuid
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+from sqlalchemy.dialects import postgresql
+from services.health_service.care.lab_review import LabReviewRequest, drafts, reviewed_values
+from services.health_service.care.document_scope import DocumentScope
+from services.health_service.db.models import Report
+from services.health_service.db.repositories.report_repository import ReportRepository
+from services.health_service.db.repositories.timeline_repository import TimelineRepository
+from services.health_service.routers import reports
+
+SHA = 'a'*64
+
+
+def report(**kw):
+    defaults = dict(id=uuid.uuid4(), owner_id=uuid.uuid4(), patient_id=uuid.uuid4(), document_kind='report',
+                    storage_path='opaque', content_sha256=SHA, parsed_status='complete', lab_drafts=drafts([{'test_name':'Hb','value_numeric':13.5}]), lab_review=None, lab_reviewed_at=None)
+    return SimpleNamespace(**(defaults | kw))
+
+
+def body(row, **kw):
+    return LabReviewRequest.model_validate(dict(original_compared=True, source_sha256=SHA,
+        decisions=[dict(candidate_id=row.lab_drafts[0]['id'],action='approve',corrected=dict(test_name='Haemoglobin',value_numeric='14.2',unit='g/dL',date_of_test='2024-01-10'))]) | kw)
+
+
+def test_untrusted_drafts_and_exact_reviewed_tuple():
+    row = report()
+    candidate = row.lab_drafts[0]
+    assert candidate['value_numeric'] == 13.5
+    values = reviewed_values(body(row), row.lab_drafts)
+    assert str(values[0]['value_numeric']) == '14.2'
+    assert 'explanation_en' not in values[0]
+    assert candidate['value_numeric'] == 13.5
+
+
+@pytest.mark.parametrize('correction', [dict(test_name='Hb',value_numeric='NaN',unit='g/dL'),dict(test_name='Hb',value_numeric='12.12345',unit='g/dL'),dict(test_name='Hb',value_numeric='12'),dict(test_name='Hb',value_numeric='12',value_text='x',unit='g/dL'),dict(test_name=' ',value_text='x'),dict(test_name='Hb',value_text='x',reference_range_low='15',reference_range_high='12')])
+def test_invalid_review_tuple_rejected(correction):
+    row = report()
+    with pytest.raises(ValidationError):
+        body(row, decisions=[dict(candidate_id=row.lab_drafts[0]['id'],action='approve',corrected=correction)])
+
+
+def test_all_candidate_decisions_required_and_explicit():
+    row = report()
+    valid = body(row)
+    with pytest.raises(ValueError):
+        reviewed_values(valid, row.lab_drafts + drafts([{'test_name':'WBC'}]))
+    with pytest.raises(ValidationError):
+        body(row, original_compared=1)
+    reject = body(row,decisions=[dict(candidate_id=row.lab_drafts[0]['id'],action='reject')])
+    assert reviewed_values(reject,row.lab_drafts) == []
+
+
+def test_legacy_draft_visibility_and_reader_query_gate():
+    row = report(lab_drafts=None)
+    old = SimpleNamespace(id=uuid.uuid4(),test_name='WBC',value_numeric=7.2)
+    data,state = reports._review_detail(row,[old])
+    assert state == 'pending_review' and data[0]['id'] == str(old.id)
+    row.content_sha256 = None
+    assert reports._review_detail(row,[old])[1] == 'review_unavailable'
+    for predicate in [ReportRepository(None).clinical_predicate(row.owner_id), TimelineRepository(None).predicate(row.owner_id)]:
+        sql=str(predicate.compile(dialect=postgresql.dialect()))
+        assert 'reports.lab_reviewed_at IS NOT NULL' in sql and 'reports.lab_review IS NOT NULL' in sql
+
+
+@pytest.mark.asyncio
+async def test_authorized_review_and_duplicate_and_scope_rejected(monkeypatch):
+    row=report()
+    scope=DocumentScope(row.patient_id,row.owner_id)
+    db=MagicMock()
+    db.scalar=AsyncMock(return_value=row)
+    db.scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: []))
+    db.execute=AsyncMock()
+    db.flush=AsyncMock()
+    monkeypatch.setattr(reports,"authorize",AsyncMock())
+    monkeypatch.setattr(reports,"audit",MagicMock())
+    get=AsyncMock(return_value=[])
+    save=AsyncMock()
+    timeline=AsyncMock()
+    monkeypatch.setattr(ReportRepository,'get_values_for_report',get)
+    monkeypatch.setattr(ReportRepository,'save_report_values',save)
+    monkeypatch.setattr(TimelineRepository,'bulk_create_events',timeline)
+    wrong=body(row,source_sha256='b'*64)
+    with pytest.raises(HTTPException) as error:
+        await reports.confirm_lab_review(row.id,wrong,row.owner_id,db,scope)
+    assert error.value.status_code == 409 and not db.execute.called
+    valid=body(row)
+    result=await reports.confirm_lab_review(row.id,valid,row.owner_id,db,scope)
+    assert result=={'lab_review_state':'reviewed','approved_count':1,'rejected_count':0}
+    assert row.lab_review['source_sha256']==SHA and row.lab_drafts[0]['value_numeric']==13.5
+    assert save.await_count==timeline.await_count==1
+    assert len(db.execute.await_args_list)==2
+    with pytest.raises(HTTPException) as error:
+        await reports.confirm_lab_review(row.id,valid,row.owner_id,db,scope)
+    assert error.value.status_code == 409 and save.await_count == 1
+    db.scalar.return_value=None
+    with pytest.raises(HTTPException) as error:
+        await reports.confirm_lab_review(row.id,valid,row.owner_id,db,scope)
+    assert error.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stale',[False,True])
+async def test_worker_only_stores_draft_on_current_lease(stale):
+    token=uuid.uuid4()
+    row=report(parsed_status='processing',processing_token=uuid.uuid4() if stale else token)
+    session=MagicMock()
+    session.scalar=AsyncMock(return_value=row)
+    session.commit=AsyncMock()
+    session.__aenter__=AsyncMock(return_value=session)
+    session.__aexit__=AsyncMock(return_value=None)
+    client=MagicMock()
+    client.__aenter__=AsyncMock(return_value=client)
+    client.__aexit__=AsyncMock(return_value=None)
+    response=MagicMock()
+    response.json.return_value={'report_id':str(row.id),'values':[{'test_name':'WBC','value_numeric':7.2}]}
+    client.post=AsyncMock(return_value=response)
+    engine=MagicMock(dispose=AsyncMock())
+    with patch('httpx.AsyncClient',return_value=client), patch('sqlalchemy.ext.asyncio.create_async_engine',return_value=engine), patch('sqlalchemy.ext.asyncio.async_sessionmaker',return_value=lambda:session):
+        await reports._trigger_parse(str(row.id),str(row.owner_id),'opaque','application/pdf','en-IN','http://never-used','postgresql+asyncpg://never-used',processing_token=str(token),expected_sha256=SHA)
+    if stale:
+        assert row.parsed_status=='processing' and not session.commit.called
+    else:
+        assert row.parsed_status=='complete' and row.lab_drafts[0]['test_name']=='WBC'
+        assert session.commit.await_count==1
+    assert not session.add.called and not session.add_all.called
+
+
+def test_migration_sql_is_additive_and_downgrade_is_guarded():
+    import importlib.util
+    import io
+    from pathlib import Path
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    migration = Path(__file__).resolve().parents[3]/'infra/migrations/versions/018_lab_review_gate.py'
+    spec=importlib.util.spec_from_file_location('lab_gate_migration',migration)
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    output=io.StringIO()
+    context=MigrationContext.configure(dialect_name='postgresql',opts={'as_sql':True,'output_buffer':output})
+    with Operations.context(context):
+        module.upgrade()
+    upgrade=output.getvalue()
+    assert 'ADD COLUMN lab_drafts JSON' in upgrade and 'ADD COLUMN lab_review JSON' in upgrade
+    assert 'ADD COLUMN lab_reviewed_at TIMESTAMP WITH TIME ZONE' in upgrade
+    assert 'DELETE' not in upgrade and 'UPDATE' not in upgrade
+    output.seek(0);output.truncate()
+    with Operations.context(context):
+        module.downgrade()
+    downgrade=output.getvalue()
+    assert downgrade.index('RAISE EXCEPTION') < downgrade.index('DROP COLUMN')
+    assert 'SELECT 1 FROM report_values' in downgrade and 'SELECT 1 FROM timeline_events' in downgrade
+
+
+def test_http_review_request_response_and_replay(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    row=report()
+    scope=DocumentScope(row.patient_id,row.owner_id)
+    db=MagicMock()
+    db.scalar=AsyncMock(return_value=row)
+    db.scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: []))
+    db.execute=AsyncMock()
+    db.flush=AsyncMock()
+    monkeypatch.setattr(reports,'authorize',AsyncMock())
+    monkeypatch.setattr(reports,'audit',MagicMock())
+    monkeypatch.setattr(ReportRepository,'get_values_for_report',AsyncMock(return_value=[]))
+    save=AsyncMock()
+    monkeypatch.setattr(ReportRepository,'save_report_values',save)
+    monkeypatch.setattr(TimelineRepository,'bulk_create_events',AsyncMock())
+    app=FastAPI()
+    app.include_router(reports.router)
+    app.dependency_overrides[reports.get_db]=lambda:db
+    app.dependency_overrides[reports.document_scope]=lambda:scope
+    payload=body(row).model_dump(mode='json')
+    path=f'/reports/{row.id}/lab-review'
+    with TestClient(app) as client:
+        assert client.post(path,json=payload).status_code==401
+        headers={'x-user-id':str(row.owner_id)}
+        assert client.post(path,json=payload | {'original_compared':False},headers=headers).status_code==422
+        assert client.post(path,json=payload | {'source_sha256':'b'*64},headers=headers).status_code==409
+        accepted=client.post(path,json=payload,headers=headers)
+        assert accepted.status_code==200 and accepted.json()['approved_count']==1
+        assert client.post(path,json=payload,headers=headers).status_code==409
+    assert save.await_count==1
+
+
+@pytest.mark.asyncio
+async def test_patient_qa_query_requires_review():
+    from services.health_service.routers.qa import _load_user_report_values
+    row=report()
+    db=MagicMock()
+    db.execute=AsyncMock(return_value=SimpleNamespace(scalars=lambda:SimpleNamespace(all=lambda:[])))
+    assert await _load_user_report_values(db,row.owner_id,scope=DocumentScope(row.patient_id,row.owner_id))==[]
+    sql=str(db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+    assert 'reports.lab_reviewed_at IS NOT NULL' in sql and 'reports.lab_review IS NOT NULL' in sql

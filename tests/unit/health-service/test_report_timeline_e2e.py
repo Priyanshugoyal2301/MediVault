@@ -9,9 +9,8 @@ Demonstrates the complete flow:
   → Date detection & semantic classification
   → Structured parsed result (AI service ParseResponse / ParsedValueOut)
   → Health service persistence (_trigger_parse)
-  → report_values persistence
-  → timeline_events persistence
-  → timeline API retrieval (chronological order)
+  → draft candidate quarantine (no clinical projections until source review)
+  → historical timeline chronology checks remain separate
 
 Strict CP-02 requirement:
   Does NOT use `/reports/demo/seed`.
@@ -30,7 +29,7 @@ from fastapi.testclient import TestClient
 
 from services.ai_service.parsers.report_parser import ReportParser
 from services.ai_service.routers.parse import ParseResponse, ParsedValueOut
-from services.health_service.db.models import ReportValue, TimelineEvent
+from services.health_service.db.models import Report, ReportValue, TimelineEvent
 from services.health_service.db.repositories.report_repository import ReportRepository
 from services.health_service.db.repositories.timeline_repository import TimelineRepository
 from services.health_service.routers.reports import _trigger_parse
@@ -127,9 +126,9 @@ class TestReportToTimelineE2E:
     without demo seed.
     """
 
-    def test_upload_to_timeline_propagation(self):
+    def test_upload_to_unreviewed_draft_propagation(self):
         """
-        Verify real report produces correctly dated report_values and timeline_events.
+        Verify mocked OCR produces dated draft candidates but no reviewed values or timeline events.
         """
         owner_id = uuid.uuid4()
         report_id = uuid.uuid4()
@@ -174,6 +173,11 @@ class TestReportToTimelineE2E:
 
         # Step 3: Health-service ingestion via _trigger_parse
         session = InMemorySession()
+        token = uuid.uuid4()
+        digest = 'a'*64
+        current = Report(id=report_id, owner_id=owner_id, parsed_status='processing', processing_token=token,
+                         content_sha256=digest, document_kind='report')
+        session.scalar = AsyncMock(return_value=current)
 
         # Mock engine and sessionmaker to yield session
         mock_factory = MagicMock()
@@ -203,39 +207,20 @@ class TestReportToTimelineE2E:
                     mime_type="application/pdf",
                     locale="en-IN",
                     ai_service_url="http://mock-ai:8003",
-                    db_url="postgresql+asyncpg://mock/db",
+                    db_url="postgresql+asyncpg://mock/db", processing_token=str(token), expected_sha256=digest,
                 )
 
         asyncio.run(_run())
 
-        # Step 4: Verify persistence in report_values
-        saved_report_values = [r for r in session.added if isinstance(r, ReportValue)]
-        assert len(saved_report_values) == len(parsed_values)
-        for rv in saved_report_values:
-            assert rv.date_of_test == date(2024, 1, 14), f"ReportValue {rv.test_name} has incorrect date {rv.date_of_test}"
-            assert rv.owner_id == owner_id
-            assert rv.report_id == report_id
-
-        # Step 5: Verify persistence in timeline_events
-        saved_timeline_events = [r for r in session.added if isinstance(r, TimelineEvent)]
-        assert len(saved_timeline_events) == len(parsed_values), "Every parsed value must generate a timeline event"
-
-        # Check specific metrics in timeline
-        hb_event = next(e for e in saved_timeline_events if e.test_name == "Haemoglobin")
-        assert hb_event.date_of_test == date(2024, 1, 14)
-        assert hb_event.value_numeric == Decimal("13.5")
-        assert hb_event.unit == "g/dL"
-        assert hb_event.source_report_id == report_id
-        assert hb_event.owner_id == owner_id
-
-        ldl_event = next(e for e in saved_timeline_events if e.test_name == "LDL Cholesterol")
-        assert ldl_event.date_of_test == date(2024, 1, 14)
-        assert ldl_event.value_numeric == Decimal("138")
-        assert ldl_event.unit == "mg/dL"
-
-        chol_event = next(e for e in saved_timeline_events if e.test_name == "Total Cholesterol")
-        assert chol_event.date_of_test == date(2024, 1, 14)
-        assert chol_event.value_numeric == Decimal("215")
+        # OCR is not approval. Dated proposals remain in draft state only.
+        assert not session.added
+        assert current.parsed_status == "complete"
+        assert current.lab_review is None and current.lab_reviewed_at is None
+        assert len(current.lab_drafts) == len(parsed_values)
+        values = {row['test_name']: row for row in current.lab_drafts}
+        assert all(row['date_of_test'] == '2024-01-14' for row in values.values())
+        assert values['Haemoglobin']['value_numeric'] == 13.5
+        assert values['LDL Cholesterol']['value_numeric'] == 138
 
     def test_chronological_ordering_across_multiple_reports(self):
         """
@@ -340,14 +325,13 @@ class TestReportToTimelineE2E:
         assert data[0]["value_numeric"] == 13.5
         assert data[0]["unit"] == "g/dL"
 
-    def test_application_upload_route_e2e_to_timeline(self, tmp_path):
+    def test_application_upload_route_e2e_quarantines_lab_drafts(self, tmp_path):
         """
         Focused application route integration test:
           POST /reports (HTTP upload with PDF magic bytes)
           -> triggers _trigger_parse in BackgroundTasks
           -> calls AI service parse
-          -> persists report_values and timeline_events
-          -> GET /timeline/{test_name} returns the event with the parsed date.
+          -> persists only source-linked lab draft candidates.
         """
         from services.health_service.db.models import Report
         from services.health_service.storage.local_storage import LocalStorage
@@ -435,6 +419,7 @@ class TestReportToTimelineE2E:
 
         with (
             patch("httpx.AsyncClient", return_value=mock_http_client),
+            patch("services.health_service.routers.reports.reserve_upload", new=AsyncMock()),
             patch("sqlalchemy.ext.asyncio.create_async_engine") as mock_engine,
             patch("sqlalchemy.ext.asyncio.async_sessionmaker", return_value=mock_factory),
             TestClient(app) as client,
@@ -452,32 +437,17 @@ class TestReportToTimelineE2E:
             assert body["original_filename"] == "lab_report.pdf"
             assert body["parsed_status"] == "pending"
 
-            # 2. Dispatch the committed pending document, as the durable worker does.
+            # 2. Claim the committed report, then dispatch the known lease.
+            row = [r for r in session.added if isinstance(r, Report)][0]
+            row.parsed_status = 'processing'
+            row.processing_token = uuid.uuid4()
+            session.scalar = AsyncMock(return_value=row)
             asyncio.run(_trigger_parse(report_id=body["id"], owner_id=str(owner_id),
-                storage_path=str([r for r in session.added if isinstance(r, Report)][0].storage_path),
+                storage_path=str(row.storage_path),
                 mime_type="application/pdf", locale="en-IN", ai_service_url="http://mock-ai:8003",
-                db_url="postgresql+asyncpg://mock/db"))
-            # Verify that processing populated the session
-            timeline_events = [e for e in session.added if isinstance(e, TimelineEvent)]
-            assert len(timeline_events) >= 5, "Timeline events must be populated from upload background task"
-            hb_event = next(e for e in timeline_events if e.test_name == "Haemoglobin")
-            assert hb_event.date_of_test == date(2024, 1, 14)
-            assert hb_event.value_numeric == Decimal("13.5")
-
-            # 3. Execute actual GET /timeline/Haemoglobin application route
-            mock_query_res = MagicMock()
-            mock_query_res.scalars.return_value.all.return_value = [hb_event]
-            session.execute = AsyncMock(return_value=mock_query_res)
-
-            timeline_resp = client.get(
-                "/timeline/Haemoglobin",
-                headers={"x-user-id": str(owner_id)},
-            )
-            assert timeline_resp.status_code == 200
-            timeline_data = timeline_resp.json()
-            assert isinstance(timeline_data, list)
-            assert len(timeline_data) == 1
-            assert timeline_data[0]["test_name"] == "Haemoglobin"
-            assert timeline_data[0]["date_of_test"] == "2024-01-14"
-            assert timeline_data[0]["value_numeric"] == 13.5
-            assert timeline_data[0]["unit"] == "g/dL"
+                db_url="postgresql+asyncpg://mock/db", processing_token=str(row.processing_token), expected_sha256=row.content_sha256))
+            assert row.parsed_status == 'complete'
+            assert len(row.lab_drafts) >= 5
+            assert not [r for r in session.added if isinstance(r,(TimelineEvent, ReportValue))]
+            # The query gate itself is independently tested against compiled SQL.
+            assert row.lab_reviewed_at is None
