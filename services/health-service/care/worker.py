@@ -2,30 +2,74 @@
 import asyncio
 import uuid
 from datetime import timedelta
+from time import monotonic
+
 from sqlalchemy import and_, or_, select
+
+from packages.shared_utils import get_logger
+from ..core.config import get_settings
 from ..db.models import Report
 from ..db.session import _SessionLocal
-from ..core.config import get_settings
 from .models import StorageDeletion, now
 
+logger = get_logger(__name__)
+_DELETION_RETRY_SECONDS = 30
+_MAX_DEFERRED_DELETIONS = 128
 
-async def run_once():
-    from ..routers.reports import _trigger_parse
+
+async def _delete_once(settings, deferred: dict[uuid.UUID, float]) -> bool:
     from ..routers.reports import _get_storage
-    settings = get_settings()
-    async with _SessionLocal() as db:
-        deletion = await db.scalar(select(StorageDeletion).order_by(StorageDeletion.created_at).with_for_update(skip_locked=True).limit(1))
-        if deletion:
+
+    # Cooldowns are bounded and local to this worker. The durable outbox row,
+    # not this map, is authoritative and remains eligible after a restart.
+    current = monotonic()
+    for deletion_id, due in list(deferred.items()):
+        if due <= current:
+            del deferred[deletion_id]
+    chosen_id = None
+    try:
+        async with _SessionLocal() as db:
+            query = select(StorageDeletion)
+            if deferred:
+                query = query.where(StorageDeletion.id.not_in(tuple(deferred)))
+            deletion = await db.scalar(query.order_by(
+                StorageDeletion.created_at, StorageDeletion.id
+            ).with_for_update(skip_locked=True).limit(1))
+            if deletion is None:
+                return False
+            chosen_id = deletion.id
             await _get_storage(settings).delete(deletion.storage_path)
             await db.delete(deletion)
             await db.commit()
             return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        # The session has exited. If the selected row still exists, retry its
+        # idempotent deletion; never drop it merely because storage failed.
+        if chosen_id is None:
+            raise
+        if len(deferred) >= _MAX_DEFERRED_DELETIONS:
+            deferred.pop(next(iter(deferred)))
+        deferred[chosen_id] = monotonic() + _DELETION_RETRY_SECONDS
+        logger.error("Document deletion deferred: %s", type(error).__name__)
+        return False
+
+
+async def run_once(deferred: dict[uuid.UUID, float] | None = None):
+    from ..routers.reports import _trigger_parse
+
+    settings = get_settings()
+    if deferred is None:
+        deferred = {}
+    deletion_processed = await _delete_once(settings, deferred)
+    # A successful or failed deletion never prevents an independent OCR claim.
     async with _SessionLocal() as db:
         row = await db.scalar(select(Report).where(or_(Report.parsed_status == "pending", and_(
             Report.parsed_status == "processing", Report.processing_started_at < now() - timedelta(minutes=5)
         ))).order_by(Report.uploaded_at).with_for_update(skip_locked=True).limit(1))
         if row is None:
-            return False
+            return deletion_processed
         row.parsed_status = "processing"
         row.processing_started_at = now()
         row.processing_token = uuid.uuid4()
@@ -38,11 +82,10 @@ async def run_once():
 
 
 async def worker_loop():
-    from packages.shared_utils import get_logger
-    logger = get_logger(__name__)
+    deferred: dict[uuid.UUID, float] = {}
     while True:
         try:
-            if not await run_once():
+            if not await run_once(deferred):
                 await asyncio.sleep(2)
         except asyncio.CancelledError:
             raise
