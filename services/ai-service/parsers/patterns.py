@@ -29,10 +29,27 @@ class PanelPattern:
     panel: str
     test_name: str
     pattern: Pattern[str]
+    dated_pattern: Pattern[str]
+    label_pattern: Pattern[str]
 
 
-def _p(panel: str, name: str, raw: str) -> PanelPattern:
-    return PanelPattern(panel=panel, test_name=name, pattern=re.compile(raw, re.IGNORECASE | re.MULTILINE))
+# Explicit ledger columns only; date must be an actual adjacent column.
+# A single pipe may separate fields, but repeated/empty pipe cells are not
+# silently collapsed into a complete measurement.
+_LEDGER_SEPARATOR = r"(?:[ \t]+|[ \t]*\|[ \t]*)"
+_LEDGER_DATE = r"([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4})"
+LEDGER_HEADER = re.compile(
+    r"^[ \t]*(?:\|[ \t]*)?(?:Measurement|Analyte|Test)" + _LEDGER_SEPARATOR
+    + r"(?:Test date|Observation date)" + _LEDGER_SEPARATOR
+    + r"(?:Result|Value)" + _LEDGER_SEPARATOR + r"(?:Unit|Units)"
+    + _LEDGER_SEPARATOR + r"(?:Interval|Reference range)[ \t]*(?:\|[ \t]*)?$",
+    re.IGNORECASE,
+)
+LEDGER_LIKE = re.compile(
+    r"^[ \t]*(?:\|[ \t]*)?[A-Za-z][A-Za-z /()-]{0,80}"
+    + _LEDGER_SEPARATOR + _LEDGER_DATE + r"(?=[ \t|]|$)",
+    re.IGNORECASE,
+)
 
 
 # Keep fields on one physical OCR line. Never capture a suffix of a
@@ -54,7 +71,17 @@ def _build(panel: str, name: str, aliases: list[str]) -> PanelPattern:
         + _REF_LOW + r"[ \t]*(?:-|–|to)[ \t]*" + _NUM
         + r"[ \t]*[\])]?)?"
     )
-    return _p(panel, name, raw)
+    dated = (
+        rf"^[ \t]*(?:\|[ \t]*)?(?:{alt}){_LEDGER_SEPARATOR}{_LEDGER_DATE}"
+        rf"{_LEDGER_SEPARATOR}{_NUM}{_LEDGER_SEPARATOR}{_UNIT}"
+        rf"{_LEDGER_SEPARATOR}{_REF_LOW}[ \t]*(?:-|–|to)[ \t]*{_NUM}"
+        r"[ \t]*(?:\|[ \t]*)?$"
+    )
+    return PanelPattern(
+        panel, name, re.compile(raw, re.IGNORECASE | re.MULTILINE),
+        re.compile(dated, re.IGNORECASE | re.MULTILINE),
+        re.compile(rf"^[ \t|]*(?:{alt})(?=[ \t:|=]|$)", re.IGNORECASE),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -138,9 +165,36 @@ HBA1C_PATTERNS: list[PanelPattern] = [
     ]),
 ]
 
+# Explicit transcription vocabulary only; no reference ranges, clinical
+# equivalences, broad acronym expansion, or inferred unit conversions.
+CHEMISTRY_PATTERNS: list[PanelPattern] = [
+    _build("Electrolytes", "Sodium", ["sodium", "serum sodium"]),
+    _build("Electrolytes", "Potassium", ["potassium", "serum potassium"]),
+    _build("Electrolytes", "Chloride", ["chloride", "serum chloride"]),
+    _build("Chemistry", "Calcium", ["calcium", "serum calcium"]),
+    _build("Chemistry", "Magnesium", ["magnesium", "serum magnesium"]),
+    _build("Chemistry", "Phosphate", ["phosphate", "serum phosphate"]),
+    _build("Renal", "Urea", ["urea", "serum urea"]),
+    _build("Renal", "Creatinine", ["creatinine", "serum creatinine"]),
+    _build("Renal", "Uric Acid", ["uric acid", "serum uric acid"]),
+    _build("Liver Chemistry", "Total Protein", ["total protein", "protein total"]),
+    _build("Liver Chemistry", "Albumin", ["albumin", "serum albumin"]),
+    _build("Liver Chemistry", "Globulin", ["globulin", "serum globulin"]),
+    _build("Liver Chemistry", "Alkaline Phosphatase", ["alkaline phosphatase"]),
+    _build("Liver Chemistry", "Alanine Aminotransferase", ["alanine aminotransferase"]),
+    _build("Liver Chemistry", "Aspartate Aminotransferase", ["aspartate aminotransferase"]),
+    _build("Liver Chemistry", "Bilirubin Total", ["total bilirubin", "bilirubin total"]),
+    _build("Liver Chemistry", "Bilirubin Direct", ["direct bilirubin", "bilirubin direct"]),
+    _build("Iron Studies", "Iron", ["iron", "serum iron"]),
+    _build("Iron Studies", "Ferritin", ["ferritin", "serum ferritin"]),
+    _build("Iron Studies", "Transferrin", ["transferrin", "serum transferrin"]),
+    _build("Iron Studies", "Transferrin Saturation", ["transferrin saturation"]),
+    _build("Muscle Chemistry", "Creatine Kinase", ["creatine kinase"]),
+]
+
 # ---------------------------------------------------------------------------
 # Combined list — parser iterates this in order
 # ---------------------------------------------------------------------------
 ALL_PATTERNS: list[PanelPattern] = (
-    CBC_PATTERNS + LIPID_PATTERNS + THYROID_PATTERNS + HBA1C_PATTERNS
+    CBC_PATTERNS + LIPID_PATTERNS + THYROID_PATTERNS + HBA1C_PATTERNS + CHEMISTRY_PATTERNS
 )

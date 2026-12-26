@@ -181,10 +181,16 @@ async def parse_report(
                 type(exc).__name__,
             )
             canonical = raw_name
-        try:
-            unit = normalizer.normalize_unit(canonical, pv.unit)
-        except Exception:
-            unit = pv.unit
+        # Missing OCR units stay missing; canonical defaults would be
+        # an invented transcription rather than observed source evidence.
+        if pv.unit is None or not pv.unit.strip():
+            unit = None
+            review_reason = review_reason or "missing_unit"
+        else:
+            try:
+                unit = normalizer.normalize_unit(canonical, pv.unit)
+            except Exception:
+                unit = pv.unit
 
         exp = explain(
             test_name=canonical,

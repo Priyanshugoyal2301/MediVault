@@ -27,7 +27,7 @@ from .dates import (
     select_clinical_date,
     extract_line_observation_date,
 )
-from .patterns import ALL_PATTERNS
+from .patterns import ALL_PATTERNS, LEDGER_HEADER, LEDGER_LIKE
 
 _DATE_LABEL = r"(?:sample collection date|specimen collection date|collection date|sample date|specimen date|sample collected on|specimen collected on|test date|date of test|tested(?: on)?|observation date|date of observation|report date|result date|analysis date)"
 # Header-only label vocabulary. Observation-row date parsing remains separate.
@@ -216,7 +216,7 @@ class ReportParser:
         # Stop at the first recognized measurement row.
         header = []
         for line in text.split("\n"):
-            if any(pp.pattern.match(line) for pp in ALL_PATTERNS):
+            if LEDGER_HEADER.fullmatch(line) or any(pp.pattern.match(line) for pp in ALL_PATTERNS):
                 break
             if _HEADER_PREFIX.match(line.lstrip()):
                 candidates = _header_line_candidates(line)
@@ -231,19 +231,49 @@ class ReportParser:
         if doc_date is None:
             doc_date = self._document_header_date(text)
 
-        matches = sorted(
-            ((match.start(), pp, match) for pp in ALL_PATTERNS for match in pp.pattern.finditer(text)),
-            key=lambda item: item[0],
-        )
+        # Header context is explicit and local. No cross-line value joins.
+        # In a dated ledger, reject incomplete or unlabeled date-column rows;
+        # do not fall back to the ordinary parser and interpret a date prefix.
+        matches = []
+        ledger = False
+        start = 0
+        for physical in text.splitlines(keepends=True):
+            line = physical.removesuffix("\n")
+            if LEDGER_HEADER.fullmatch(line):
+                ledger = True
+            elif ledger and not line.strip():
+                pass
+            elif ledger:
+                dated = [(pp, pp.dated_pattern.match(text, start)) for pp in ALL_PATTERNS]
+                dated = [(pp, match) for pp, match in dated if match is not None]
+                if dated:
+                    matches.extend((start, pp, match, True) for pp, match in dated)
+                elif not (LEDGER_LIKE.match(line) or any(pp.label_pattern.match(line) for pp in ALL_PATTERNS)):
+                    ledger = False
+            else:
+                # Date-column-looking rows without the explicit header are
+                # outside this narrow layout, even if a numeric prefix fits.
+                if not LEDGER_LIKE.match(line):
+                    for pp in ALL_PATTERNS:
+                        m = pp.pattern.match(text, start)
+                        if m is not None:
+                            matches.append((start, pp, m, False))
+            start += len(physical)
         rows: list[tuple[ParsedValue, str]] = []
-        for match_start, pp, match in matches:
-            val_str, unit_str, ref_low_str, ref_high_str = match.groups()
+        for match_start, pp, match, is_dated in matches:
+            if is_dated:
+                row_date_str, val_str, unit_str, ref_low_str, ref_high_str = match.groups()
+            else:
+                row_date_str = None
+                val_str, unit_str, ref_low_str, ref_high_str = match.groups()
             val_numeric = _to_decimal(val_str, self._number_format)
             low = _to_decimal(ref_low_str, self._number_format)
             high = _to_decimal(ref_high_str, self._number_format)
 
             # Partial/ambiguous/inverted bounds must not imply a normal result.
-            if ref_low_str is not None and ref_high_str is not None:
+            if is_dated:
+                balanced = True
+            elif ref_low_str is not None and ref_high_str is not None:
                 opening = text[match.end(2) if unit_str else match.end(1):match.start(3)].strip(" |\t")
                 closing = text[match.end(4):match.end()].strip()
                 balanced = (opening, closing) in {("", ""), ("(", ")"), ("[", "]")}
@@ -293,7 +323,21 @@ class ReportParser:
                 reason = "numeric_token_too_long"
             if reason is None and ref_text is not None and (low is None or high is None):
                 reason = "ambiguous_reference_range"
-            if re.search(_DATE_LABEL, line_text, re.IGNORECASE):
+            if unit_str is None or not unit_str.strip():
+                unit_str = None
+                val_numeric = None
+                reason = reason or "missing_unit"
+            if row_date_str is not None:
+                row_date = parse_date_string(row_date_str)
+                if row_date is None:
+                    chosen_date = None
+                    val_numeric = None
+                    reason = "invalid_explicit_date"
+                else:
+                    chosen_date = DateCandidate(row_date, row_date.isoformat(),
+                        SemanticDateType.TEST, CONFIDENCE_BY_TYPE[SemanticDateType.TEST],
+                        row_date_str, label_text="Test date column")
+            elif re.search(_DATE_LABEL, line_text, re.IGNORECASE):
                 # Explicit but invalid row dates must remain unknown.
                 chosen_date = _unambiguous_explicit_date(line_text)
             else:
