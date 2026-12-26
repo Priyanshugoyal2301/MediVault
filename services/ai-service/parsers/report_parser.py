@@ -111,8 +111,34 @@ _VISIT_META = re.compile(
     r"^[ \t]*Visit(?:[ \t]+|[ \t]*:[ \t]*)[A-Za-z0-9][A-Za-z0-9_-]{0,31}"
     r"[ \t]*\|[ \t]*(?P<dates>.+)$",re.IGNORECASE,
 )
-_META_OPENER = re.compile(r"^[ \t|]*(?:Panel(?=[ \t:|=]|$)|Visit(?=[ \t:|=]|$|[A-Za-z0-9_-]+(?:[ \t|:]|$)))",re.IGNORECASE)
 _OBSERVATION_HEADER_TYPES = frozenset({SemanticDateType.COLLECTION,SemanticDateType.TEST})
+
+
+# Detection-only vocabulary. The normalized surface must never provide
+# positive date parsing or convert malformed section names to valid dates.
+_NEGATIVE_OBSERVATION_HEADER = re.compile(
+    r"^(?:date of collection|collected date|collected on|collected at|"
+    r"date of examination|examination date|examined on|testing date|"
+    r"testing|performed on|date of analysis|test dt|coll dt|"
+    r"sample coll|specimen coll)(?=[ :|=]|$)",re.IGNORECASE,
+)
+_NEGATIVE_META_OPENER = re.compile(
+    r"^(?:Panel|Visit)(?=[ :|=]|$|[A-Za-z0-9_-]+(?:[ :|=]|$))",
+    re.IGNORECASE,
+)
+
+def _negative_header_surface(line: str) -> str:
+    line=re.sub(r"[\u200b\u200c\u200d\ufeff\u2060]", "", line)
+    return " ".join(line.split()).lstrip(" |")
+
+def _suspicious_meta(line: str) -> bool:
+    return bool(_NEGATIVE_META_OPENER.match(_negative_header_surface(line)))
+
+def _suspicious_observation_header(line: str) -> bool:
+    normalized=_negative_header_surface(line)
+    match=_HEADER_PREFIX.match(normalized)
+    return bool((match and _HEADER_TYPES[match.group().lower()] in _OBSERVATION_HEADER_TYPES)
+                or _NEGATIVE_OBSERVATION_HEADER.match(normalized))
 
 
 def _page_date_candidates(text: str, *, mixed: bool=False) -> list[DateCandidate] | None:
@@ -138,7 +164,7 @@ def _page_header_context(page: PageText, blocks: tuple[ExplicitBlock,...]) -> Da
     """One explicit collection/test header on this physical page only."""
     raw=page.text.replace("\r\n","\n").replace("\r","\n")
     all_lines=re.split(r"[\n\f]",raw)
-    meta_lines=[line for line in all_lines if _META_OPENER.match(line)]
+    meta_lines=[line for line in all_lines if _suspicious_meta(line)]
     if len(meta_lines)>1:
         return None
     # A form-feed is a hard context boundary, not an invented physical page.
@@ -150,7 +176,7 @@ def _page_header_context(page: PageText, blocks: tuple[ExplicitBlock,...]) -> Da
         if possible_block_start(line) or LEDGER_HEADER.fullmatch(line) or any(pp.pattern.match(line) for pp in ALL_PATTERNS):
             prefix_end=i
             break
-        if _META_OPENER.match(line):
+        if _suspicious_meta(line):
             match=_PANEL_META.fullmatch(line) or _VISIT_META.fullmatch(line)
             selected=_page_date_candidates(match["dates"],mixed=True) if match and len(line)<=200 else None
             if not selected or not any(c.date_type in _OBSERVATION_HEADER_TYPES for c in selected):
@@ -162,6 +188,8 @@ def _page_header_context(page: PageText, blocks: tuple[ExplicitBlock,...]) -> Da
             if not selected:
                 return None
             candidates.extend(selected)
+        elif _suspicious_observation_header(line):
+            return None
     # A section opener later in the page, even malformed, prevents assigning
     # a single context to earlier/later observations.
     if meta_lines and not seen_meta:
@@ -171,8 +199,7 @@ def _page_header_context(page: PageText, blocks: tuple[ExplicitBlock,...]) -> Da
     own_date_lines={block.end_line-1 for block in blocks if block.date_text is not None}
     for i in range(prefix_end,len(prefix_lines)):
         line=prefix_lines[i]
-        match=_HEADER_PREFIX.match(line.lstrip())
-        if match and _HEADER_TYPES[match.group().lower()] in _OBSERVATION_HEADER_TYPES and i not in own_date_lines:
+        if _suspicious_observation_header(line) and i not in own_date_lines:
             return None
     return _unambiguous_ranked_date([c for c in candidates if c.date_type in _OBSERVATION_HEADER_TYPES])
 
@@ -598,10 +625,16 @@ class ReportParser:
                 r"[ \t]*[:=]?[ \t]*(?:[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})",
                 tail, re.IGNORECASE,
             )
+            unresolved_row_tail = False
             if tail and not (date_tail and extract_line_observation_date(tail)):
-                val_numeric = None
-                reason = "unresolved_numeric_row_tail"
+                if page_contexts is not None and date_tail:
+                    reason = reason or "invalid_explicit_observation_date"
+                else:
+                    unresolved_row_tail = True
+                    val_numeric = None
+                    reason = "unresolved_numeric_row_tail"
             if unit_str and len(unit_str) > 1 and unit_str[0].casefold() in {"e", "x", "/"} and unit_str[1].isnumeric():
+                unresolved_row_tail = True
                 val_numeric = None
                 reason = "unresolved_numeric_row_tail"
             if len(line_text) > 500:
@@ -638,6 +671,12 @@ class ReportParser:
                 else:
                     explicit = _page_date_candidates(tail) if date_tail else None
                     chosen_date = _unambiguous_ranked_date([c for c in explicit or [] if c.date_type in _OBSERVATION_HEADER_TYPES])
+                    if chosen_date is None:
+                        reason = reason or "invalid_explicit_observation_date"
+            elif page_contexts is not None and unresolved_row_tail:
+                # Unsupported own-date fields or ambiguous trailing tokens
+                # cannot inherit an earlier date or falsely claim its source.
+                chosen_date = None
             else:
                 inherited_context=context_by_position.get(match_start)
                 chosen_date = inherited_context if page_contexts is not None else doc_date

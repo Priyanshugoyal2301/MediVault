@@ -147,3 +147,33 @@ def test_mixed_separator_explicit_own_date_never_falls_back():
 def test_report_only_own_date_not_observation_context():
     row,=parse("Test Date: 2025-02-14\n"+ROW+" Report Date: 2025-02-15")
     assert row.date_of_test is None
+
+@pytest.mark.parametrize("later", [
+    "Test  Date: 2025-02-15", "Test\tDate: 2025-02-15",
+    "Te\u200bst Date: 2025-02-15", "Vi\u200bsit B | Test Date: 2025-02-15",
+    "Pa\u200bnel: Chemistry | Test Date: 2025-02-15", " | Test Date: 2025-02-15",
+    "Visit\u00a0B | Test Date: 2025-02-15", "Date of collection: 2025-02-15",
+    "Collected on: 2025-02-15", "Performed on: 2025-02-15",
+    "Test Dt: 2025-02-15", "PanelCBC | Test Date: 2025-02-15",
+])
+def test_suspicious_later_headers_negative_only(later):
+    rows=parse("Visit A | Test Date: 2025-02-14\n"+ROW+"\n"+later+"\nUrea 20 mg/dL 10-40")
+    assert len(rows)==2 and all(row.date_of_test is None and row.source_provenance is None for row in rows)
+    rows=parse(later+"\n"+ROW)
+    assert len(rows)==1 and rows[0].date_of_test is None
+
+@pytest.mark.parametrize("tail", ["Test Dt", "Date of collection", "Collected on", "Performed on", "Sample Coll Date",
+                                 "Issue Date", "Print Date", "Printed on", "Report Dt", "unknown dated note"])
+def test_unresolved_own_tail_suppresses_context(tail):
+    row,=parse("Test Date: 2025-02-14\n"+ROW+" "+tail+": 2025-02-15")
+    assert row.date_of_test is None and row.source_provenance is None
+    assert row.value_numeric is None and row.review_reason=="unresolved_numeric_row_tail"
+
+def test_invalid_explicit_own_date_retains_draft_but_not_context():
+    row,=parse("Test Date: 2025-02-14\n"+ROW+" Test Date: 03/04-2025")
+    assert row.date_of_test is None and row.source_provenance is None
+    assert row.value_numeric==Decimal("138") and row.review_reason=="invalid_explicit_observation_date"
+
+def test_overlong_unresolved_tail_cannot_inherit_even_when_reason_changes():
+    row,=parse("Test Date: 2025-02-14\n"+ROW+" Test Dt: 2025-02-15 "+"x"*500)
+    assert row.date_of_test is None and row.source_provenance is None and row.value_numeric is None
