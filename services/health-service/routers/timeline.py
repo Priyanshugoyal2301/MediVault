@@ -40,6 +40,9 @@ class TimelineSummaryItem(BaseModel):
     latest_value_numeric: float | None
     latest_value_text: str | None
     data_point_count: int
+    bounded_sample: bool = True
+    sample_limit: int = 1000
+    sample_may_be_truncated: bool = False
 
 
 class TimelineEventOut(BaseModel):
@@ -91,9 +94,8 @@ async def get_timeline_summary(
     scope: Annotated[DocumentScope, Depends(document_scope)],
 ) -> list[TimelineSummaryItem]:
     """
-    Returns a summary of the user's full health timeline:
-    one entry per distinct test_name with the latest value, date, and
-    total number of data points recorded.
+    Returns a summary of at most 1,000 newest observations passing review
+    validation. Counts describe the bounded sample, never the total archive.
 
     This is the main dashboard view for the health timeline feature.
     """

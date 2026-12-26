@@ -22,6 +22,7 @@ import asyncio
 import uuid
 from datetime import date, datetime, UTC
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -290,8 +291,19 @@ class TestReportToTimelineE2E:
         mock_event.unit = "g/dL"
         mock_event.source_report_id = uuid.uuid4()
 
+        from services.health_service.care.lab_review import drafts, LabReviewRequest
+        candidates = drafts([{"test_name":"Haemoglobin","value_numeric":13.5}])
+        digest = "a"*64
+        patient = uuid.uuid4()
+        decisions = LabReviewRequest.model_validate({"original_compared":True,"source_sha256":digest,
+            "decisions":[{"candidate_id":candidates[0]["id"],"action":"approve",
+            "corrected":{"test_name":"Haemoglobin","value_numeric":"13.5","unit":"g/dL","date_of_test":"2024-01-14"}}]})
+        report = SimpleNamespace(id=mock_event.source_report_id,owner_id=owner_id,patient_id=patient,
+            document_kind="report",storage_path="opaque",parsed_status="complete",content_sha256=digest,
+            lab_reviewed_at=datetime.now(UTC),lab_drafts=candidates,
+            lab_review={"source_sha256":digest,"patient_id":str(patient),"reviewer_id":str(owner_id),"decisions":decisions.model_dump(mode="json")})
         mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [mock_event]
+        mock_result.all.return_value = [(mock_event,report)]
 
         mock_session = MagicMock()
         mock_session.scalar = AsyncMock(return_value=None)

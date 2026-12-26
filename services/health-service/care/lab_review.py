@@ -169,3 +169,37 @@ def reviewed_values(body, candidates):
             value['source_provenance'] = 'Human compared selected measurement with original document'
             result.append(value)
     return result
+
+
+def reviewed_receipt_valid(report):
+    """One complete semantic receipt gate for document, history and QA readers."""
+    if (report.document_kind != "report" or report.storage_path.startswith("demo://")
+            or report.parsed_status != "complete" or report.lab_reviewed_at is None
+            or not valid_source_sha(report.content_sha256)):
+        return False
+    receipt = report.lab_review
+    if (not isinstance(receipt, dict) or receipt.get("source_sha256") != report.content_sha256
+            or not canonical_uuid(receipt.get("reviewer_id")) or not canonical_uuid(receipt.get("patient_id"))
+            or (report.patient_id is not None and receipt["patient_id"] != str(report.patient_id))
+            or not valid_candidate_set(report.lab_drafts)):
+        return False
+    try:
+        original_decision = LabReviewRequest.model_validate(receipt.get("decisions"))
+        if original_decision.source_sha256 != report.content_sha256:
+            return False
+        reviewed_values(original_decision, report.lab_drafts)
+    except ValueError:
+        return False
+    return True
+
+
+def validated_clinical_rows(joined, source_id_field):
+    """Validate each bounded joined report once; a corrupt receipt hides all its rows."""
+    valid = {}
+    for row, report in joined:
+        if report is None or getattr(row, source_id_field) != report.id or row.owner_id != report.owner_id:
+            continue
+        if report.id not in valid:
+            valid[report.id] = reviewed_receipt_valid(report)
+        if valid[report.id]:
+            yield row

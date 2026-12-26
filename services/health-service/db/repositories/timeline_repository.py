@@ -17,6 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..base_repository import ScopedRepository
 from ..models import Report, TimelineEvent
+from .report_repository import ReportRepository
+from ...care.lab_review import validated_clinical_rows
+
+_SUMMARY_LIMIT = 1000
 
 
 class TimelineRepository(ScopedRepository[TimelineEvent]):
@@ -27,7 +31,6 @@ class TimelineRepository(ScopedRepository[TimelineEvent]):
         self.scope = scope
 
     def predicate(self, owner_id):
-        from .report_repository import ReportRepository
         reports = select(Report.id).where(ReportRepository(self._session, self.scope).clinical_predicate(owner_id))
         return TimelineEvent.source_report_id.in_(reports)
 
@@ -138,15 +141,17 @@ class TimelineRepository(ScopedRepository[TimelineEvent]):
         Returns oldest-first so callers can directly pass to trend detector.
         """
         result = await self._session.execute(
-            select(TimelineEvent)
+            select(TimelineEvent, Report)
+            .join(Report, Report.id == TimelineEvent.source_report_id)
+            .options(ReportRepository.receipt_projection())
             .where(
-                self.predicate(owner_id),
+                ReportRepository(self._session, self.scope).clinical_predicate(owner_id),
                 TimelineEvent.test_name == test_name,
             )
-            .order_by(TimelineEvent.date_of_test.asc())
-            .limit(limit)
+            .order_by(TimelineEvent.date_of_test.asc(), TimelineEvent.id)
+            .limit(min(max(limit, 0), 200))
         )
-        return result.scalars().all()
+        return list(validated_clinical_rows(result.all(), "source_report_id"))
 
     async def get_timeline_summary(
         self,
@@ -159,14 +164,18 @@ class TimelineRepository(ScopedRepository[TimelineEvent]):
 
         Scoped to owner_id — cannot return cross-user data.
         """
-        # Fetch all events for the owner, then group in Python (avoids
-        # database-specific window-function syntax that may not work on SQLite in tests).
+        # Bounded newest sample. No global archive enumeration or N+1 receipt reads.
         result = await self._session.execute(
-            select(TimelineEvent)
-            .where(self.predicate(owner_id))
-            .order_by(TimelineEvent.test_name, TimelineEvent.date_of_test.desc())
+            select(TimelineEvent, Report)
+            .join(Report, Report.id == TimelineEvent.source_report_id)
+            .options(ReportRepository.receipt_projection())
+            .where(ReportRepository(self._session, self.scope).clinical_predicate(owner_id))
+            .order_by(TimelineEvent.date_of_test.desc(), TimelineEvent.id)
+            .limit(_SUMMARY_LIMIT)
         )
-        rows = result.scalars().all()
+        joined = result.all()
+        rows = list(validated_clinical_rows(joined, "source_report_id"))
+        may_be_truncated = len(joined) >= _SUMMARY_LIMIT or len(rows) != len(joined)
 
         summary: dict[str, dict] = {}
         for row in rows:
@@ -180,6 +189,9 @@ class TimelineRepository(ScopedRepository[TimelineEvent]):
                     ),
                     "latest_value_text": row.value_text,
                     "data_point_count": 0,
+                    "bounded_sample": True,
+                    "sample_limit": _SUMMARY_LIMIT,
+                    "sample_may_be_truncated": may_be_truncated,
                 }
             summary[row.test_name]["data_point_count"] += 1
 

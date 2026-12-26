@@ -39,3 +39,13 @@ role permissions or joint frontend/clinical safety; validate on a disposable
 fictional database before any deployment.
 
 The obsolete product demo seed returns 410 without writing synthetic records; old demo rows remain physically preserved but never enter clinical readers. Unknown per-row dates are never inherited from top-level report dates. A known source digest is a stored identity plus explicit reviewer attestation, not a new storage re-verification during this mutation. Document authorization is rechecked after report locking, but revocation after that check is not proven linearizable; test transaction races on a disposable database.
+
+All clinical readers apply the same structural/semantic receipt validator after
+a bounded, joined database prefilter. Receipt decisions must cover exactly the
+current unique draft IDs, and every approved tuple must validate; a damaged
+receipt cannot leak its clinical projections. Validation is cached per report
+within the fetched slice. QA returns at most 50 rows and per-test history at most
+200; invalid rows can underfill these limits. The timeline overview counts only
+validated observations in its deterministic newest 1,000-row sample and includes
+bounded_sample, sample_limit and sample_may_be_truncated fields, not an archive
+total. No global archive enumeration or per-row database queries are required.

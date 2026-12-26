@@ -21,6 +21,7 @@ from packages.shared_utils import get_logger
 from ..core.config import Settings, get_settings
 from ..db.models import Report, ReportValue
 from ..care.document_scope import DocumentScope, document_scope
+from ..care.lab_review import validated_clinical_rows
 from ..db.repositories.report_repository import ReportRepository
 from ..db.session import get_db
 
@@ -65,12 +66,14 @@ async def _load_user_report_values(
     scope=None,
 ) -> list[dict]:
     result = await db.execute(
-        select(ReportValue)
-        .where(ReportValue.report_id.in_(select(Report.id).where(ReportRepository(db, scope).clinical_predicate(owner_id))))
-        .order_by(ReportValue.created_at.desc())
-        .limit(limit)
+        select(ReportValue, Report)
+        .join(Report, Report.id == ReportValue.report_id)
+        .options(ReportRepository.receipt_projection())
+        .where(ReportRepository(db, scope).clinical_predicate(owner_id))
+        .order_by(ReportValue.created_at.desc(), ReportValue.id)
+        .limit(min(max(limit, 0), 50))
     )
-    rows = list(result.scalars().all())
+    rows = list(validated_clinical_rows(result.all(), "report_id"))
     return [
         {
             "test_name": r.test_name,

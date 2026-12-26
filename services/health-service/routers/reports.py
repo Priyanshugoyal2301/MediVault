@@ -33,7 +33,7 @@ from ..storage.local_storage import LocalStorage, StorageFullError, DocumentInte
 from ..storage.s3_storage import S3Storage
 from ..care.storage_usage import reserve_upload
 from ..care.lab_review import (LabReviewRequest, candidate, drafts, reviewed_values,
-                               valid_candidate_set, valid_source_sha, canonical_uuid)
+                               valid_candidate_set, valid_source_sha, reviewed_receipt_valid)
 from ..care.policy import authorize, audit
 from fastapi.encoders import jsonable_encoder
 
@@ -416,19 +416,7 @@ def _review_detail(report, stored):
     if report.parsed_status != "complete" or not valid_source_sha(report.content_sha256):
         return [], "review_unavailable"
     if report.lab_reviewed_at is not None or report.lab_review is not None:
-        receipt = report.lab_review
-        if (report.lab_reviewed_at is None or not isinstance(receipt, dict)
-                or receipt.get("source_sha256") != report.content_sha256
-                or not canonical_uuid(receipt.get("reviewer_id")) or not canonical_uuid(receipt.get("patient_id"))
-                or (report.patient_id is not None and receipt["patient_id"] != str(report.patient_id))
-                or not valid_candidate_set(report.lab_drafts)):
-            return [], "review_unavailable"
-        try:
-            original_decision = LabReviewRequest.model_validate(receipt.get("decisions"))
-            if original_decision.source_sha256 != report.content_sha256:
-                return [], "review_unavailable"
-            reviewed_values(original_decision, report.lab_drafts)
-        except ValueError:
+        if not reviewed_receipt_valid(report):
             return [], "review_unavailable"
         return report.lab_drafts, "reviewed"
     if report.lab_drafts is None:

@@ -18,6 +18,7 @@ import asyncio
 import uuid
 from datetime import date, datetime, UTC
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -46,6 +47,25 @@ def _make_event(
     m.source_report_id = uuid.uuid4()
     m.created_at = datetime.now(UTC)
     return m
+
+
+def _reviewed_join(event):
+    from services.health_service.care.lab_review import drafts, LabReviewRequest
+    source = drafts([{"test_name": event.test_name, "value_numeric": event.value_numeric}])
+    patient = uuid.uuid4()
+    digest = "a"*64
+    decision = LabReviewRequest.model_validate({
+        "original_compared": True, "source_sha256": digest,
+        "decisions": [{"candidate_id": source[0]["id"], "action": "approve",
+                       "corrected": {"test_name": event.test_name, "value_numeric": event.value_numeric,
+                                     "unit": event.unit or "g/dL", "date_of_test": event.date_of_test.isoformat()}}],
+    })
+    report = SimpleNamespace(id=event.source_report_id, owner_id=event.owner_id, patient_id=patient,
+                             storage_path="opaque", document_kind="report", parsed_status="complete",
+                             content_sha256=digest, lab_reviewed_at=datetime.now(UTC), lab_drafts=source,
+                             lab_review={"source_sha256":digest,"reviewer_id":str(event.owner_id),"patient_id":str(patient),
+                                         "decisions":decision.model_dump(mode="json")})
+    return event, report
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +114,7 @@ class TestTimelineRepository:
             event_new = _make_event(owner_id, "Haemoglobin", date(2025, 1, 1), 13.5)
 
             result_mock = MagicMock()
-            result_mock.scalars.return_value.all.return_value = [event_old, event_new]
+            result_mock.all.return_value = [_reviewed_join(event_old), _reviewed_join(event_new)]
 
             session = MagicMock()
             session.scalar = AsyncMock(return_value=None)
@@ -122,7 +142,7 @@ class TestTimelineRepository:
             ]
 
             result_mock = MagicMock()
-            result_mock.scalars.return_value.all.return_value = events
+            result_mock.all.return_value = [_reviewed_join(event) for event in events]
 
             session = MagicMock()
             session.scalar = AsyncMock(return_value=None)
@@ -137,6 +157,7 @@ class TestTimelineRepository:
 
             hb_entry = next(s for s in summary if s["test_name"] == "Haemoglobin")
             assert hb_entry["data_point_count"] == 2
+            assert hb_entry["bounded_sample"] and hb_entry["sample_limit"] == 1000
 
         asyncio.run(_run())
 
@@ -153,7 +174,7 @@ class TestTimelineRepository:
             user_a = uuid.uuid4()
 
             empty_result = MagicMock()
-            empty_result.scalars.return_value.all.return_value = []
+            empty_result.all.return_value = []
 
             session = MagicMock()
             session.scalar = AsyncMock(return_value=None)
@@ -180,7 +201,7 @@ async def _stub_get_db():
     session = MagicMock()
     session.scalar = AsyncMock(return_value=None)
     result_mock = MagicMock()
-    result_mock.scalars.return_value.all.return_value = []
+    result_mock.all.return_value = []
     session.execute = AsyncMock(return_value=result_mock)
     yield session
 

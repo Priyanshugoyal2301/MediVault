@@ -45,6 +45,7 @@ def client(_stub_env_and_db, monkeypatch):
         session.scalar = AsyncMock(return_value=None)
         result = MagicMock()
         result.scalars.return_value.all.return_value = []
+        result.all.return_value = []
         session.execute = AsyncMock(return_value=result)
         yield session
 

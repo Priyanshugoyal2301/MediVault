@@ -197,7 +197,7 @@ async def test_patient_qa_query_requires_review():
     from services.health_service.routers.qa import _load_user_report_values
     row=report()
     db=MagicMock()
-    db.execute=AsyncMock(return_value=SimpleNamespace(scalars=lambda:SimpleNamespace(all=lambda:[])))
+    db.execute=AsyncMock(return_value=SimpleNamespace(all=lambda:[]))
     assert await _load_user_report_values(db,row.owner_id,scope=DocumentScope(row.patient_id,row.owner_id))==[]
     sql=str(db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
     assert 'reports.lab_reviewed_at IS NOT NULL' in sql and 'reports.lab_review IS NOT NULL' in sql
@@ -250,3 +250,70 @@ def test_demo_seed_is_gone_without_db_access():
         response=client.post('/reports/demo/seed',headers={'x-user-id':str(uuid.uuid4())})
         assert response.status_code==410
         assert 'values' not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_every_clinical_reader_filters_corrupt_same_length_receipts(monkeypatch):
+    from copy import deepcopy
+    from datetime import date
+    from services.health_service.care import lab_review
+    from services.health_service.routers.qa import _load_user_report_values
+    good=report()
+    good.lab_reviewed_at=datetime.now(UTC)
+    good.lab_review={'source_sha256':SHA,'patient_id':str(good.patient_id),'reviewer_id':str(good.owner_id),'decisions':body(good).model_dump(mode='json')}
+    cases=[]
+    for kind in ('duplicate','wrong_id','wrong_action','wrong_date','wrong_digest','legacy','demo','wrong_scope'):
+        bad=deepcopy(good);bad.id=uuid.uuid4()
+        if kind=='duplicate':
+            bad.lab_drafts.append(deepcopy(bad.lab_drafts[0]))
+            bad.lab_review['decisions']['decisions'].append(deepcopy(bad.lab_review['decisions']['decisions'][0]))
+        elif kind=='wrong_id':
+            bad.lab_review['decisions']['decisions'][0]['candidate_id']=str(uuid.uuid4())
+        elif kind=='wrong_action':
+            bad.lab_review['decisions']['decisions'][0]['action']='unknown'
+        elif kind=='wrong_date':
+            bad.lab_review['decisions']['decisions'][0]['corrected']['date_of_test']=86400
+        elif kind=='wrong_digest':
+            bad.lab_review['decisions']['source_sha256']='b'*64
+        elif kind=='legacy':
+            bad.lab_review=None;bad.lab_reviewed_at=None;bad.lab_drafts=None
+        elif kind=='demo':
+            bad.storage_path='demo://test'
+        else:
+            bad.lab_review['patient_id']=str(uuid.uuid4())
+        assert reports._review_detail(bad,[])[1]!='reviewed'
+        cases.append(bad)
+    def projection(source):
+        return SimpleNamespace(owner_id=source.owner_id,report_id=source.id,source_report_id=source.id,
+            test_name='Hb',value_numeric=13.5,value_text=None,unit='g/dL',panel=None,date_of_test=date(2024,1,10),explanation_en=None)
+    valid_projection=projection(good)
+    joined=[(projection(source),source) for source in cases]+[(valid_projection,good),(valid_projection,good)]
+    # Mismatched joined identity and owners cannot pass even with valid receipt.
+    forged=projection(good);forged.owner_id=uuid.uuid4()
+    joined += [(forged,good)]
+    db=MagicMock()
+    db.execute=AsyncMock(return_value=SimpleNamespace(all=lambda:joined))
+    scope=DocumentScope(good.patient_id,good.owner_id)
+    original=lab_review.reviewed_receipt_valid
+    counter={}
+    def counted(r):
+        counter[r.id]=counter.get(r.id,0)+1
+        return original(r)
+    monkeypatch.setattr(lab_review,'reviewed_receipt_valid',counted)
+    qa=await _load_user_report_values(db,good.owner_id,scope=scope)
+    assert len(qa)==2 and counter[good.id]==1
+    assert db.execute.await_count==1
+    counter.clear()
+    repo=TimelineRepository(db,scope)
+    timeline=await repo.list_events_for_test(good.owner_id,'Hb')
+    assert timeline==[valid_projection,valid_projection] and counter[good.id]==1
+    counter.clear()
+    summary=await repo.get_timeline_summary(good.owner_id)
+    assert len(summary)==1 and summary[0]['data_point_count']==2 and summary[0]['bounded_sample']
+    assert summary[0]['sample_limit']==1000 and summary[0]['sample_may_be_truncated']
+    assert counter[good.id]==1 and db.execute.await_count==3
+    for call, expected_limit in zip(db.execute.await_args_list, [50, 200, 1000], strict=True):
+        stmt=call.args[0]
+        assert stmt._limit_clause.value == expected_limit
+        sql=str(stmt.compile(dialect=postgresql.dialect()))
+        assert 'JOIN reports ON' in sql and 'reports.lab_reviewed_at IS NOT NULL' in sql

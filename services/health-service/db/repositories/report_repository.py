@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 
 from sqlalchemy import select, update, delete, and_, or_, cast, String, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from ..base_repository import ScopedRepository
 from ..models import Report, ReportValue
@@ -58,6 +59,13 @@ class ReportRepository(ScopedRepository[Report]):
             or_(Report.patient_id.is_(None), Report.lab_review["patient_id"].as_string() == cast(Report.patient_id, String)),
             draft_count.between(1, 250),
         )
+
+    @staticmethod
+    def receipt_projection():
+        # Avoid retrieving filenames, original storage bytes or extracted text.
+        return load_only(Report.id, Report.owner_id, Report.patient_id, Report.storage_path,
+                         Report.document_kind, Report.parsed_status, Report.content_sha256,
+                         Report.lab_reviewed_at, Report.lab_review, Report.lab_drafts)
 
     async def get_by_id(self, record_id, owner_id):
         return await self._session.scalar(select(Report).where(Report.id == record_id, self.predicate(owner_id)))
