@@ -151,6 +151,15 @@ _FIELD_IN_CELL = re.compile(
 )
 
 
+# Negative guard only: unsupported explicit synonyms are competing fields
+# in an otherwise recognized card, never a new positive parsing grammar.
+_COMPETING_CARD_FIELD = re.compile(
+    r"^[ \t|]*(?:Range|Ref range|Ref interval|Reference interval|Date of test|"
+    r"Observation date|Date of observation|Tested on)[ \t]*[:=|]",
+    re.IGNORECASE,
+)
+
+
 def _next_field(lines: list[str], separators: list[str], previous: int, *, max_blanks: int | None = 1) -> int | None:
     """Advance over at most one blank between explicit fields; never FF."""
     pos=previous+1
@@ -221,7 +230,10 @@ def _labeled_card(lines: list[str], separators: list[str], start: int) -> Explic
                 return None
             end=following+1
             following=_next_field(lines,separators,following,max_blanks=None)
-        if following is not None and _CONTINUATION_FIELD.match(lines[following]):
+        if following is not None and (
+            _CONTINUATION_FIELD.match(lines[following])
+            or _COMPETING_CARD_FIELD.match(lines[following])
+        ):
             return None
     raw=_source(lines,separators,start,end)
     if len(raw)>500:

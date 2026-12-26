@@ -113,3 +113,19 @@ def test_actual_route_mock_one_sidecar_call(monkeypatch,tmp_path):
     assert response.status_code==200 and backend.calls==1
     row,=response.json()["values"]
     assert row["test_name"]=="Magnesium" and row["source_row"]==CARD and row["date_of_test"] is None
+
+@pytest.mark.parametrize("label", ["Range", "Ref range", "Reference interval", "Ref interval"])
+def test_alternative_explicit_range_tail_abstains(label):
+    assert parse(INLINE+"\n\n"+label+": 70-90")==[]
+
+@pytest.mark.parametrize("label", ["Date of test", "Observation Date", "Date of observation", "Tested on"])
+def test_alternative_explicit_date_tail_abstains(label):
+    assert parse(INLINE+"\nTest Date: 2025-02-08\n\n"+label+": 2025-02-09")==[]
+
+def test_competing_guard_does_not_remove_separate_measurement_or_cross_physical_boundary():
+    rows=parse(INLINE+"\nGlucose 91 mg/dL 70-99")
+    assert [r.test_name for r in rows]==["Ferritin","Glucose"]
+    assert len(parse(INLINE,"Range: 70-90"))==1
+    assert len(parse(INLINE+"\fRange: 70-90"))==1
+    rows=parse(INLINE+"\n"+CARD)
+    assert len(rows)==2
