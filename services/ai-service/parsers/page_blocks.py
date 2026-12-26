@@ -166,7 +166,11 @@ def scan_page_blocks(page: PageText) -> tuple[ExplicitBlock, ...]:
 
 def possible_block_start(line: str) -> bool:
     """A conservative header-scan stop, not a positive block recognition."""
-    if _ANALYTE.fullmatch(line):
+    if re.match(r"^[ \t|]*Analyte(?=[ \t:|=]|$)", line, re.IGNORECASE):
+        return True
+    # An empty explicit Test opener is a possible truncated table header,
+    # not an ordinary semantic Test Date or TEST ONLY notice.
+    if re.fullmatch(r"[ \t|]*Test[ \t]*[:=|]?[ \t]*",line,re.IGNORECASE):
         return True
     # Even unsupported/malformed vertical or transposed fields signal that
     # any following Test Date may be block-local. Explicit Result Date is
