@@ -103,8 +103,8 @@ Tech: `parsers/patterns.py`
 Evidence: same
 
 **19. Why demo seed?**  
-Short: Deterministic judging; OCR is environment-sensitive.  
-Tech: `POST /reports/demo/seed` writes values+timeline.  
+Short: The former deterministic demo seed is disabled in the product API to avoid synthetic clinical records.
+Tech: Authenticated POST /reports/demo/seed returns 410 and performs no writes; fictional document fixtures can be reviewed in isolated tests.
 Evidence: `health-service/routers/reports.py`
 
 **20. File type safety?**  

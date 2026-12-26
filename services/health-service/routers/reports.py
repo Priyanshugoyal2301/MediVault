@@ -32,7 +32,8 @@ from ..db.session import get_db
 from ..storage.local_storage import LocalStorage, StorageFullError, DocumentIntegrityError, encrypted_size
 from ..storage.s3_storage import S3Storage
 from ..care.storage_usage import reserve_upload
-from ..care.lab_review import LabReviewRequest, candidate, drafts, reviewed_values
+from ..care.lab_review import (LabReviewRequest, candidate, drafts, reviewed_values,
+                               valid_candidate_set, valid_source_sha, canonical_uuid)
 from ..care.policy import authorize, audit
 from fastapi.encoders import jsonable_encoder
 
@@ -194,17 +195,13 @@ async def _trigger_parse(
             if parse_data.get("report_id") != report_id:
                 raise ValueError("Extraction response report does not match")
             parsed_values: list[dict] = parse_data.get("values", [])
-            doc_level_date = parse_data.get("report_date") or parse_data.get("date_of_test")
             logger.info(
                 "Parse complete: report_id=%s values=%d",
                 report_id,
                 len(parsed_values),
             )
 
-            # Representation B: values inherit document-level date if no observation-specific date
-            for v in parsed_values:
-                if not v.get("date_of_test") and doc_level_date:
-                    v["date_of_test"] = doc_level_date
+            # A top-level date may belong to a different row. Keep unknown row dates unknown.
 
         # Extraction is not approval. Persist only source-linked draft candidates.
         from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -213,7 +210,7 @@ async def _trigger_parse(
             async with async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)() as session:
                 current = await session.scalar(select(Report).where(Report.id == uuid.UUID(report_id), Report.owner_id == uuid.UUID(owner_id)).with_for_update())
                 if (current is None or not processing_token or str(current.processing_token) != processing_token
-                        or current.parsed_status != "processing" or current.lab_reviewed_at is not None
+                        or current.parsed_status != "processing" or current.lab_reviewed_at is not None or current.lab_review is not None
                         or current.content_sha256 != expected_sha256 or current.document_kind != document_kind):
                     return
                 current.extracted_text = parse_data.get("extracted_text")
@@ -253,7 +250,7 @@ async def _trigger_parse(
             async with factory() as session:
                 current = await session.scalar(select(Report).where(Report.id == uuid.UUID(report_id), Report.owner_id == uuid.UUID(owner_id)).with_for_update())
                 if (current is None or not processing_token or str(current.processing_token) != processing_token
-                        or current.parsed_status != "processing" or current.lab_reviewed_at is not None
+                        or current.parsed_status != "processing" or current.lab_reviewed_at is not None or current.lab_review is not None
                         or current.content_sha256 != expected_sha256 or current.document_kind != document_kind):
                     return
                 current.processing_note = note
@@ -415,11 +412,34 @@ async def get_report(
 def _review_detail(report, stored):
     if report.document_kind != "report" or report.storage_path.startswith("demo://"):
         return [], "not_applicable"
-    if report.lab_reviewed_at is not None and report.lab_review is not None:
-        return report.lab_drafts or [], "reviewed"
-    candidates = report.lab_drafts if report.lab_drafts is not None else [candidate(row, identity=row.id) for row in stored]
-    state = "pending_review" if report.parsed_status == "complete" and report.content_sha256 and candidates else "review_unavailable"
-    return candidates, state
+    # Unknown or contradictory persisted state is not eligible for review.
+    if report.parsed_status != "complete" or not valid_source_sha(report.content_sha256):
+        return [], "review_unavailable"
+    if report.lab_reviewed_at is not None or report.lab_review is not None:
+        receipt = report.lab_review
+        if (report.lab_reviewed_at is None or not isinstance(receipt, dict)
+                or receipt.get("source_sha256") != report.content_sha256
+                or not canonical_uuid(receipt.get("reviewer_id")) or not canonical_uuid(receipt.get("patient_id"))
+                or (report.patient_id is not None and receipt["patient_id"] != str(report.patient_id))
+                or not valid_candidate_set(report.lab_drafts)):
+            return [], "review_unavailable"
+        try:
+            original_decision = LabReviewRequest.model_validate(receipt.get("decisions"))
+            if original_decision.source_sha256 != report.content_sha256:
+                return [], "review_unavailable"
+            reviewed_values(original_decision, report.lab_drafts)
+        except ValueError:
+            return [], "review_unavailable"
+        return report.lab_drafts, "reviewed"
+    if report.lab_drafts is None:
+        if not 1 <= len(stored) <= 250 or any(not isinstance(row.id, uuid.UUID) for row in stored):
+            return [], "review_unavailable"
+        candidates = [candidate(row, identity=row.id) for row in stored]
+    else:
+        candidates = report.lab_drafts
+    if not valid_candidate_set(candidates):
+        return [], "review_unavailable"
+    return candidates, "pending_review"
 
 
 @router.post("/{report_id}/lab-review")
@@ -468,216 +488,10 @@ async def confirm_lab_review(report_id: uuid.UUID, body: LabReviewRequest,
     return {"lab_review_state": "reviewed", "approved_count": len(approved), "rejected_count": len(candidates)-len(approved)}
 
 
-# ---------------------------------------------------------------------------
-# Demo seed — deterministic hackathon path (no OCR / Tesseract required)
-# ---------------------------------------------------------------------------
-
-_DEMO_PANELS: dict[str, list[dict]] = {
-    "cbc": [
-        {
-            "test_name": "Haemoglobin",
-            "panel": "CBC",
-            "value_numeric": 10.5,
-            "unit": "g/dL",
-            "reference_range_low": 12.0,
-            "reference_range_high": 15.5,
-            "reference_range_text": "12.0 - 15.5",
-            "date_of_test": "2025-02-10",
-            "explanation_en": (
-                "Haemoglobin carries oxygen in red blood cells. Haemoglobin is 10.5 g/dL, "
-                "which is below the typical reference range (reference range: 12.0 - 15.5). "
-                "A haemoglobin level below the reference range is commonly associated with anaemia, "
-                "which can have several causes including iron or vitamin deficiency. "
-                "This is worth discussing with your doctor."
-            ),
-            "explanation_hi": (
-                "हीमोग्लोबिन लाल रक्त कोशिकाओं में ऑक्सीजन ले जाता है। हीमोग्लोबिन का परिणाम 10.5 g/dL है, "
-                "जो सामान्य संदर्भ सीमा से कम है। कृपया अपने डॉक्टर से चर्चा करें।"
-            ),
-        },
-        {
-            "test_name": "Total Leucocyte Count (WBC)",
-            "panel": "CBC",
-            "value_numeric": 7200,
-            "unit": "cells/µL",
-            "reference_range_low": 4000,
-            "reference_range_high": 11000,
-            "reference_range_text": "4000 - 11000",
-            "date_of_test": "2025-02-10",
-            "explanation_en": (
-                "White blood cells help the body respond to infection. "
-                "Total Leucocyte Count (WBC) is 7200 cells/µL (reference range: 4000 - 11000). "
-                "This result is within the typical reference range on the report."
-            ),
-            "explanation_hi": "डब्ल्यूबीसी का परिणाम संदर्भ सीमा के भीतर है।",
-        },
-        {
-            "test_name": "Platelet Count",
-            "panel": "CBC",
-            "value_numeric": 240000,
-            "unit": "/µL",
-            "reference_range_low": 150000,
-            "reference_range_high": 400000,
-            "reference_range_text": "150000 - 400000",
-            "date_of_test": "2025-02-10",
-            "explanation_en": (
-                "Platelets help blood clot. Platelet Count is 240000 /µL "
-                "(reference range: 150000 - 400000), within the typical reference range."
-            ),
-            "explanation_hi": "प्लेटलेट काउंट सामान्य सीमा में है।",
-        },
-    ],
-    "lipid": [
-        {
-            "test_name": "LDL Cholesterol",
-            "panel": "Lipid",
-            "value_numeric": 165,
-            "unit": "mg/dL",
-            "reference_range_low": 0,
-            "reference_range_high": 130,
-            "reference_range_text": "< 130",
-            "date_of_test": "2025-01-15",
-            "explanation_en": (
-                "LDL Cholesterol is 165 mg/dL, which is above the typical reference range "
-                "(reference range: < 130). Elevated LDL is commonly discussed with a doctor "
-                "in the context of long-term heart health. This is not a diagnosis."
-            ),
-            "explanation_hi": "एलडीएल कोलेस्ट्रॉल संदर्भ सीमा से अधिक है। कृपया डॉक्टर से चर्चा करें।",
-        },
-        {
-            "test_name": "HDL Cholesterol",
-            "panel": "Lipid",
-            "value_numeric": 45,
-            "unit": "mg/dL",
-            "reference_range_low": 40,
-            "reference_range_high": 60,
-            "reference_range_text": "40 - 60",
-            "date_of_test": "2025-01-15",
-            "explanation_en": "HDL Cholesterol is 45 mg/dL within the typical reference range on this report.",
-            "explanation_hi": "एचडीएल कोलेस्ट्रॉल सामान्य सीमा में है।",
-        },
-        {
-            "test_name": "Triglycerides",
-            "panel": "Lipid",
-            "value_numeric": 180,
-            "unit": "mg/dL",
-            "reference_range_low": 0,
-            "reference_range_high": 150,
-            "reference_range_text": "< 150",
-            "date_of_test": "2025-01-15",
-            "explanation_en": (
-                "Triglycerides is 180 mg/dL, above the typical reference range on this report. "
-                "Discuss lifestyle and clinical context with your doctor."
-            ),
-            "explanation_hi": "ट्राइग्लीसराइड स्तर संदर्भ सीमा से अधिक है।",
-        },
-    ],
-}
-
-# Extra historical LDL points so statistical monitor / z-score has a visible trend
-_DEMO_LDL_HISTORY = [
-    {"test_name": "LDL Cholesterol", "date_of_test": "2023-11-10", "value_numeric": 125, "unit": "mg/dL"},
-    {"test_name": "LDL Cholesterol", "date_of_test": "2024-04-15", "value_numeric": 138, "unit": "mg/dL"},
-    {"test_name": "LDL Cholesterol", "date_of_test": "2024-09-05", "value_numeric": 152, "unit": "mg/dL"},
-    {"test_name": "LDL Cholesterol", "date_of_test": "2025-01-15", "value_numeric": 165, "unit": "mg/dL"},
-]
-
-
-@router.post("/demo/seed", status_code=201, response_model=ReportDetailOut)
-async def seed_demo_report(
-    owner_id: Annotated[uuid.UUID, Depends(_get_owner_id)],
-    db: Annotated[AsyncSession, Depends(get_db)],
-    scope: Annotated[DocumentScope, Depends(document_scope)],
-    panel: str = "cbc",
-):
-    """
-    Deterministic demo seed for hackathon judging — no OCR required.
-    Creates a completed report + values + timeline events for the authenticated user.
-    """
-    from datetime import date
-
-    panel_key = panel.lower().strip()
-    if panel_key not in _DEMO_PANELS:
-        raise HTTPException(status_code=400, detail="panel must be one of: cbc, lipid")
-
-    values = _DEMO_PANELS[panel_key]
-    repo = ReportRepository(db, scope)
-    timeline_repo = TimelineRepository(db)
-
-    report = await repo.create_report(
-        owner_id=owner_id,
-        original_filename=f"demo_{panel_key}_panel.txt",
-        storage_path=f"demo://{panel_key}/{owner_id}",
-        mime_type="text/plain",
-    )
-    await repo.set_parsing_status(report.id, owner_id, "complete")
-
-    await repo.save_report_values(
-        owner_id=owner_id,
-        report_id=report.id,
-        parsed_values=values,
-    )
-
-    timeline_events = []
-    for v in values:
-        timeline_events.append(
-            {
-                "test_name": v["test_name"],
-                "date_of_test": date.fromisoformat(v["date_of_test"]),
-                "value_numeric": v.get("value_numeric"),
-                "value_text": v.get("value_text"),
-                "unit": v.get("unit"),
-            }
-        )
-    if panel_key == "lipid":
-        # Richer history for anomaly demo (avoid duplicating the latest point)
-        for h in _DEMO_LDL_HISTORY[:-1]:
-            timeline_events.append(
-                {
-                    "test_name": h["test_name"],
-                    "date_of_test": date.fromisoformat(h["date_of_test"]),
-                    "value_numeric": h["value_numeric"],
-                    "value_text": None,
-                    "unit": h["unit"],
-                }
-            )
-
-    await timeline_repo.bulk_create_events(
-        owner_id=owner_id,
-        source_report_id=report.id,
-        events=timeline_events,
-    )
-    await db.commit()
-
-    stored = await repo.get_values_for_report(report.id, owner_id)
-    logger.info("Demo seed created: report_id=%s panel=%s", report.id, panel_key)
-    return ReportDetailOut(
-        id=str(report.id),
-        original_filename=report.original_filename,
-        parsed_status="complete",
-        uploaded_at=report.uploaded_at.isoformat(),
-        document_kind=report.document_kind,
-        document_date=report.document_date.isoformat() if report.document_date else None,
-        extracted_text=report.extracted_text,
-        processing_note=report.processing_note,
-        values=[
-            ReportValueOut(
-                id=str(v.id),
-                test_name=v.test_name,
-                panel=v.panel,
-                value_numeric=float(v.value_numeric) if v.value_numeric is not None else None,
-                value_text=v.value_text,
-                unit=v.unit,
-                reference_range_low=float(v.reference_range_low) if v.reference_range_low is not None else None,
-                reference_range_high=float(v.reference_range_high) if v.reference_range_high is not None else None,
-                reference_range_text=v.reference_range_text,
-                date_of_test=v.date_of_test.isoformat() if v.date_of_test else None,
-                explanation_en=("For a child, review this result and the report’s age-specific reference range with their clinician." if scope.pediatric else getattr(v, "explanation_en", None)),
-                explanation_hi=("बच्चे के परिणाम और आयु के अनुसार संदर्भ सीमा की समीक्षा डॉक्टर के साथ करें।" if scope.pediatric else getattr(v, "explanation_hi", None)),
-            )
-            for v in stored
-        ],
-    )
+@router.post("/demo/seed")
+async def seed_demo_report(owner_id: Annotated[uuid.UUID, Depends(_get_owner_id)]):
+    """Obsolete product mutation: never mix hypothetical data into patient records."""
+    raise HTTPException(410, "Synthetic patient-data seeding is disabled. Use fictional document fixtures for local testing.")
 
 
 @router.delete("/{report_id}", status_code=204)

@@ -119,7 +119,7 @@ async def test_worker_only_stores_draft_on_current_lease(stale):
     client.__aenter__=AsyncMock(return_value=client)
     client.__aexit__=AsyncMock(return_value=None)
     response=MagicMock()
-    response.json.return_value={'report_id':str(row.id),'values':[{'test_name':'WBC','value_numeric':7.2}]}
+    response.json.return_value={'report_id':str(row.id),'values':[{'test_name':'WBC','value_numeric':7.2}], 'report_date':'2024-01-01'}
     client.post=AsyncMock(return_value=response)
     engine=MagicMock(dispose=AsyncMock())
     with patch('httpx.AsyncClient',return_value=client), patch('sqlalchemy.ext.asyncio.create_async_engine',return_value=engine), patch('sqlalchemy.ext.asyncio.async_sessionmaker',return_value=lambda:session):
@@ -128,6 +128,7 @@ async def test_worker_only_stores_draft_on_current_lease(stale):
         assert row.parsed_status=='processing' and not session.commit.called
     else:
         assert row.parsed_status=='complete' and row.lab_drafts[0]['test_name']=='WBC'
+        assert row.lab_drafts[0]['date_of_test'] is None
         assert session.commit.await_count==1
     assert not session.add.called and not session.add_all.called
 
@@ -200,3 +201,52 @@ async def test_patient_qa_query_requires_review():
     assert await _load_user_report_values(db,row.owner_id,scope=DocumentScope(row.patient_id,row.owner_id))==[]
     sql=str(db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
     assert 'reports.lab_reviewed_at IS NOT NULL' in sql and 'reports.lab_review IS NOT NULL' in sql
+
+
+@pytest.mark.parametrize('bad_date',[0,0.0,86400,'86400','2024-01-01T00:00:00','2024-1-1','2024-02-30','２０２４-０１-０１'])
+def test_explicit_date_rejects_epoch_datetime_or_invalid_dates(bad_date):
+    row=report()
+    with pytest.raises(ValidationError):
+        body(row, decisions=[dict(candidate_id=row.lab_drafts[0]['id'],action='approve',corrected=dict(test_name='Hb',value_numeric='14',unit='g/dL',date_of_test=bad_date))])
+
+
+@pytest.mark.parametrize('bad_kind',['oversize','wrong_type','duplicate','damaged_row','bad_uuid','bad_value'])
+def test_bad_stored_draft_unavailable_without_mutation(bad_kind):
+    row=report()
+    single=row.lab_drafts[0]
+    invalid={'oversize':drafts([{'test_name':'Hb'} for _ in range(250)])+[single], 'wrong_type':{}, 'duplicate':[single,single], 'damaged_row':[{}], 'bad_uuid':[single | {'id':'not-id'}], 'bad_value':[single | {'value_numeric':'14'}]}[bad_kind]
+    row.lab_drafts=invalid
+    assert reports._review_detail(row,[])==([], 'review_unavailable')
+    assert row.lab_drafts is invalid
+
+
+def test_legacy_oversize_and_bad_marker_fail_closed():
+    row=report(lab_drafts=None)
+    old=[SimpleNamespace(id=uuid.uuid4(),test_name='Hb') for _ in range(251)]
+    assert reports._review_detail(row,old)==([], 'review_unavailable')
+    row=report()
+    row.lab_reviewed_at=datetime.now(UTC)
+    row.lab_review={'source_sha256':SHA,'patient_id':str(row.patient_id),'reviewer_id':str(row.owner_id),'decisions':body(row).model_dump(mode='json')}
+    assert reports._review_detail(row,[])[1]=='reviewed'
+    row.parsed_status='failed'
+    assert reports._review_detail(row,[])==([], 'review_unavailable')
+    row.parsed_status='complete';row.lab_review['source_sha256']='b'*64
+    assert reports._review_detail(row,[])==([], 'review_unavailable')
+    row.lab_review=None
+    assert reports._review_detail(row,[])==([], 'review_unavailable')
+    row.storage_path='demo://cbc/fictional'
+    assert reports._review_detail(row,[])==([], 'not_applicable')
+
+
+def test_demo_seed_is_gone_without_db_access():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    app=FastAPI();app.include_router(reports.router)
+    def no_db():
+        pytest.fail('obsolete demo route attempted database access')
+    app.dependency_overrides[reports.get_db]=no_db
+    with TestClient(app) as client:
+        assert client.post('/reports/demo/seed').status_code==401
+        response=client.post('/reports/demo/seed',headers={'x-user-id':str(uuid.uuid4())})
+        assert response.status_code==410
+        assert 'values' not in response.json()

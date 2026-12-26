@@ -37,3 +37,5 @@ not be deployed with dirty hosted AI code or real patient information. Mock test
 and generated migration SQL do not establish actual PostgreSQL row-lock behavior,
 role permissions or joint frontend/clinical safety; validate on a disposable
 fictional database before any deployment.
+
+The obsolete product demo seed returns 410 without writing synthetic records; old demo rows remain physically preserved but never enter clinical readers. Unknown per-row dates are never inherited from top-level report dates. A known source digest is a stored identity plus explicit reviewer attestation, not a new storage re-verification during this mutation. Document authorization is rechecked after report locking, but revocation after that check is not proven linearizable; test transaction races on a disposable database.

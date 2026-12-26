@@ -8,7 +8,7 @@ structurally enforced at the query layer per 02_ARCHITECTURE.md §4.
 import uuid
 from datetime import UTC, date, datetime
 
-from sqlalchemy import select, update, delete, and_
+from sqlalchemy import select, update, delete, and_, or_, cast, String, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..base_repository import ScopedRepository
@@ -39,7 +39,25 @@ class ReportRepository(ScopedRepository[Report]):
         return self.scope.predicate() if self.scope else and_(Report.owner_id == owner_id, Report.patient_id.is_(None))
 
     def clinical_predicate(self, owner_id):
-        return and_(self.predicate(owner_id), Report.lab_reviewed_at.is_not(None), Report.lab_review.is_not(None), Report.parsed_status == "complete", Report.document_kind == "report")
+        draft_count = case((func.json_typeof(Report.lab_drafts) == "array", func.json_array_length(Report.lab_drafts)), else_=0)
+        decisions = Report.lab_review["decisions"]["decisions"]
+        decision_count = case((func.json_typeof(decisions) == "array", func.json_array_length(decisions)), else_=0)
+        uuid_pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        return and_(
+            self.predicate(owner_id), Report.parsed_status == "complete", Report.document_kind == "report",
+            ~Report.storage_path.startswith("demo://"), Report.lab_reviewed_at.is_not(None),
+            Report.lab_review.is_not(None), func.json_typeof(Report.lab_review) == "object", Report.content_sha256.is_not(None),
+            Report.content_sha256.op("~")("^[0-9a-f]{64}$"),
+            Report.lab_review["source_sha256"].as_string() == Report.content_sha256,
+            Report.lab_review["reviewer_id"].as_string().op("~")(uuid_pattern),
+            Report.lab_review["patient_id"].as_string().op("~")(uuid_pattern),
+            Report.lab_review["decisions"]["source_sha256"].as_string() == Report.content_sha256,
+            func.json_typeof(Report.lab_review["decisions"]["original_compared"]) == "boolean",
+            Report.lab_review["decisions"]["original_compared"].as_string() == "true",
+            decision_count == draft_count,
+            or_(Report.patient_id.is_(None), Report.lab_review["patient_id"].as_string() == cast(Report.patient_id, String)),
+            draft_count.between(1, 250),
+        )
 
     async def get_by_id(self, record_id, owner_id):
         return await self._session.scalar(select(Report).where(Report.id == record_id, self.predicate(owner_id)))

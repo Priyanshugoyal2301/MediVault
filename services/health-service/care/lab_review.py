@@ -1,5 +1,6 @@
 """Explicit human confirmation of source-linked lab candidates, not clinical certification."""
 import math
+import re
 import uuid
 from datetime import date
 from decimal import Decimal
@@ -45,6 +46,49 @@ def drafts(rows):
     return [candidate(row) for row in rows]
 
 
+def valid_candidate_set(rows):
+    """Fail closed on damaged/oversized persisted drafts; do not repair in place."""
+    if not isinstance(rows, list) or not 1 <= len(rows) <= _MAX_CANDIDATES:
+        return False
+    ids = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"id", *FIELDS, *NUMBERS}:
+            return False
+        try:
+            identity = row["id"]
+            if not isinstance(identity, str) or str(uuid.UUID(identity)) != identity or identity in ids:
+                return False
+            ids.add(identity)
+        except (ValueError, TypeError, AttributeError):
+            return False
+        if not isinstance(row["test_name"], str) or not row["test_name"].strip():
+            return False
+        for key, limit in FIELDS.items():
+            value = row[key]
+            if value is not None and (not isinstance(value, str) or len(value) > limit):
+                return False
+        for key in NUMBERS:
+            value = row[key]
+            if value is not None:
+                try:
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        return False
+                except OverflowError:
+                    return False
+    return True
+
+
+def valid_source_sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 Text200 = Annotated[str, Field(min_length=1, max_length=200)]
 Text100 = Annotated[str, Field(min_length=1, max_length=100)]
 Number = Annotated[Decimal, Field(max_digits=10, decimal_places=4, allow_inf_nan=False)]
@@ -61,6 +105,15 @@ class ReviewedTuple(BaseModel):
     reference_range_high: Number | None = None
     reference_range_text: Text200 | None = None
     date_of_test: date | None = None
+
+    @field_validator("date_of_test", mode="before")
+    @classmethod
+    def exact_printed_date(cls, value):
+        if value is None or type(value) is date:
+            return value
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError("Measurement date must be YYYY-MM-DD or null")
+        return value
 
     @model_validator(mode='after')
     def valid_tuple(self):
@@ -103,6 +156,8 @@ class LabReviewRequest(BaseModel):
 
 
 def reviewed_values(body, candidates):
+    if not valid_candidate_set(candidates):
+        raise ValueError("Invalid review candidates")
     expected = {row['id'] for row in candidates}
     actual = [str(d.candidate_id) for d in body.decisions]
     if len(actual) != len(set(actual)) or len(expected) != len(candidates) or set(actual) != expected:
