@@ -19,13 +19,29 @@ from packages.shared_utils import get_logger
 from ..ocr.base import OcrBackend
 from .dates import (
     DateCandidate,
-    extract_document_date,
+    PRECEDENCE_RANKS,
+    SemanticDateType,
+    extract_dates,
+    select_clinical_date,
     extract_line_observation_date,
 )
 from .patterns import ALL_PATTERNS
 
-_DATE_LABEL = r"(?:sample collection date|specimen collection date|collection date|test date|date of test|tested(?: on)?|observation date|date of observation|report date|result date|analysis date)"
+_DATE_LABEL = r"(?:sample collection date|specimen collection date|collection date|sample date|specimen date|sample collected on|specimen collected on|test date|date of test|tested(?: on)?|observation date|date of observation|report date|result date|analysis date)"
 _HEADER_DATE = re.compile(r"^[ \t]*" + _DATE_LABEL + r"[ \t]*[:=]?[ \t]*(?:[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[ \t-]+[A-Za-z]{3,9}[ \t-]+[0-9]{4})[ \t]*$", re.IGNORECASE)
+
+
+def _unambiguous_explicit_date(text: str) -> DateCandidate | None:
+    """Select an explicit semantic date only if its highest-precedence tier agrees."""
+    candidates = [c for c in extract_dates(text)
+                  if c.date_type not in {SemanticDateType.ADMINISTRATIVE, SemanticDateType.UNLABELLED}]
+    if not candidates:
+        return None
+    rank = min(PRECEDENCE_RANKS[c.date_type] for c in candidates)
+    strongest = [c for c in candidates if PRECEDENCE_RANKS[c.date_type] == rank]
+    if len({c.date_iso for c in strongest}) != 1:
+        return None
+    return select_clinical_date(strongest)
 
 logger = get_logger(__name__)
 
@@ -136,7 +152,7 @@ class ReportParser:
                 break
             if _HEADER_DATE.fullmatch(line):
                 header.append(line)
-        return extract_document_date("\n".join(header)) if header else None
+        return _unambiguous_explicit_date("\n".join(header)) if header else None
 
     def _extract_values(
         self, text: str, doc_date: DateCandidate | None = None
@@ -195,7 +211,7 @@ class ReportParser:
             if tail and not (date_tail and extract_line_observation_date(tail)):
                 val_numeric = None
                 reason = "unresolved_numeric_row_tail"
-            if unit_str and re.match(r"(?:[ex][0-9]|/[0-9])", unit_str, re.IGNORECASE):
+            if unit_str and len(unit_str) > 1 and unit_str[0].casefold() in {"e", "x", "/"} and unit_str[1].isnumeric():
                 val_numeric = None
                 reason = "unresolved_numeric_row_tail"
             if len(line_text) > 500:
@@ -208,7 +224,7 @@ class ReportParser:
                 reason = "ambiguous_reference_range"
             if re.search(_DATE_LABEL, line_text, re.IGNORECASE):
                 # Explicit but invalid row dates must remain unknown.
-                chosen_date = extract_line_observation_date(line_text)
+                chosen_date = _unambiguous_explicit_date(line_text)
             else:
                 chosen_date = doc_date
             date_iso = chosen_date.date_iso if chosen_date else None

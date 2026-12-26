@@ -208,3 +208,19 @@ def test_header_fallback_only_and_invalid_explicit_row_date_never_inherits():
                 "Hb: 13.4 g/dL Test Date: 11/02/2024")
     assert [v.date_of_test for v in out] == ["2024-02-10",None,"2024-02-11"]
     assert out[1].value_numeric is None
+
+
+@pytest.mark.parametrize("raw", ["8 E³","8 x₃","8 /³"])
+def test_unicode_exponent_marker_never_yields_prefix(raw):
+    row, = parse(f"WBC: {raw}")
+    assert row.value_numeric is None and row.review_reason == "unresolved_numeric_row_tail"
+
+
+def test_equal_precedence_conflicting_header_dates_are_unknown():
+    row, = parse("Test Date: 01/02/2024\nTest Date: 03/02/2024\nWBC: 8000 /uL")
+    assert row.date_of_test is None
+
+
+def test_consistent_same_tier_and_distinct_precedence_headers():
+    row, = parse("Specimen Date: 09/05/2023\nSample Date: 09/05/2023\nTest Date: 10/05/2023\nWBC: 8100 /uL")
+    assert row.date_of_test == "2023-05-09" and row.date_type == "collection"
