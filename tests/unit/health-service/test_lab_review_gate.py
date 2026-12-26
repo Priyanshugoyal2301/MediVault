@@ -284,8 +284,8 @@ async def test_every_clinical_reader_filters_corrupt_same_length_receipts(monkey
         assert reports._review_detail(bad,[])[1]!='reviewed'
         cases.append(bad)
     def projection(source):
-        return SimpleNamespace(owner_id=source.owner_id,report_id=source.id,source_report_id=source.id,
-            test_name='Hb',value_numeric=13.5,value_text=None,unit='g/dL',panel=None,date_of_test=date(2024,1,10),explanation_en=None)
+        return SimpleNamespace(id=uuid.uuid4(),owner_id=source.owner_id,report_id=source.id,source_report_id=source.id,
+            test_name='Haemoglobin',value_numeric=14.2,value_text=None,unit='g/dL',panel=None,date_of_test=date(2024,1,10),explanation_en=None,source_provenance='Human compared selected measurement with original document')
     valid_projection=projection(good)
     joined=[(projection(source),source) for source in cases]+[(valid_projection,good),(valid_projection,good)]
     # Mismatched joined identity and owners cannot pass even with valid receipt.
@@ -294,22 +294,22 @@ async def test_every_clinical_reader_filters_corrupt_same_length_receipts(monkey
     db=MagicMock()
     db.execute=AsyncMock(return_value=SimpleNamespace(all=lambda:joined))
     scope=DocumentScope(good.patient_id,good.owner_id)
-    original=lab_review.reviewed_receipt_valid
+    original=lab_review.receipt_approved_values
     counter={}
     def counted(r):
         counter[r.id]=counter.get(r.id,0)+1
         return original(r)
-    monkeypatch.setattr(lab_review,'reviewed_receipt_valid',counted)
+    monkeypatch.setattr(lab_review,'receipt_approved_values',counted)
     qa=await _load_user_report_values(db,good.owner_id,scope=scope)
-    assert len(qa)==2 and counter[good.id]==1
+    assert len(qa)==1 and counter[good.id]==1
     assert db.execute.await_count==1
     counter.clear()
     repo=TimelineRepository(db,scope)
     timeline=await repo.list_events_for_test(good.owner_id,'Hb')
-    assert timeline==[valid_projection,valid_projection] and counter[good.id]==1
+    assert timeline==[valid_projection] and counter[good.id]==1
     counter.clear()
     summary=await repo.get_timeline_summary(good.owner_id)
-    assert len(summary)==1 and summary[0]['data_point_count']==2 and summary[0]['bounded_sample']
+    assert len(summary)==1 and summary[0]['data_point_count']==1 and summary[0]['bounded_sample']
     assert summary[0]['sample_limit']==1000 and summary[0]['sample_may_be_truncated']
     assert counter[good.id]==1 and db.execute.await_count==3
     for call, expected_limit in zip(db.execute.await_args_list, [50, 200, 1000], strict=True):
@@ -317,3 +317,65 @@ async def test_every_clinical_reader_filters_corrupt_same_length_receipts(monkey
         assert stmt._limit_clause.value == expected_limit
         sql=str(stmt.compile(dialect=postgresql.dialect()))
         assert 'JOIN reports ON' in sql and 'reports.lab_reviewed_at IS NOT NULL' in sql
+
+
+def test_projection_gate_excludes_all_reject_forged_rows_duplicates_and_old_explanations():
+    from copy import deepcopy
+    from datetime import date
+    from services.health_service.care.lab_review import validated_clinical_rows
+    source=report()
+    source.lab_drafts=drafts([{'test_name':'Hb'},{'test_name':'WBC'}])
+    approved=body(source,decisions=[
+        dict(candidate_id=source.lab_drafts[0]['id'],action='approve',corrected=dict(test_name='Hb',value_numeric='14.2',unit='g/dL',date_of_test='2024-01-10',reference_range_low='12.0')),
+        dict(candidate_id=source.lab_drafts[1]['id'],action='reject')])
+    source.lab_reviewed_at=datetime.now(UTC)
+    source.lab_review={'source_sha256':SHA,'patient_id':str(source.patient_id),'reviewer_id':str(source.owner_id),'decisions':approved.model_dump(mode='json')}
+    row=SimpleNamespace(id=uuid.uuid4(),owner_id=source.owner_id,report_id=source.id,source_report_id=source.id,
+        test_name='Hb',value_numeric=14.2,unit='g/dL',date_of_test=date(2024,1,10),reference_range_low=12.0,
+        source_provenance='Human compared selected measurement with original document')
+    invalid=[]
+    for field,value in [('test_name','WBC'),('value_numeric',7.2),('unit','mg/dL'),('date_of_test',date(2024,1,11)),
+                        ('reference_range_low',11.0),('source_provenance','old OCR'),('concept_id','legacy')]:
+        changed=deepcopy(row);changed.id=uuid.uuid4();setattr(changed,field,value);invalid.append((changed,source))
+    duplicate=deepcopy(row);duplicate.id=uuid.uuid4()
+    old=deepcopy(row);old.id=uuid.uuid4();old.explanation_en='Unreviewed advice'
+    for field in ('report_id','source_report_id'):
+        joined=invalid+[(row,source),(duplicate,source)]
+        if field=='report_id':
+            joined=[(old,source)]+joined
+        assert list(validated_clinical_rows(joined,field))==[row]
+    rejected=LabReviewRequest.model_validate({'original_compared':True,'source_sha256':SHA,
+        'decisions':[{'candidate_id':cand['id'],'action':'reject'} for cand in source.lab_drafts]})
+    source.lab_review['decisions']=rejected.model_dump(mode='json')
+    assert reports._review_detail(source,[])[1]=='reviewed'
+    assert list(validated_clinical_rows([(row,source)],'report_id'))==[]
+    assert list(validated_clinical_rows([(row,source)],'source_report_id'))==[]
+
+
+@pytest.mark.asyncio
+async def test_report_detail_never_returns_stale_or_rejected_clinical_values(monkeypatch):
+    from datetime import date
+    from decimal import Decimal
+    from services.health_service.db.models import ReportValue
+    source=report()
+    source.original_filename='fictional.pdf';source.uploaded_at=datetime.now(UTC)
+    source.document_date=None;source.original_size_bytes=10;source.stored_size_bytes=100
+    source.extracted_text=None;source.processing_note=None
+    source.lab_reviewed_at=datetime.now(UTC)
+    source.lab_review={'source_sha256':SHA,'patient_id':str(source.patient_id),'reviewer_id':str(source.owner_id),
+        'decisions':body(source).model_dump(mode='json')}
+    approved=ReportValue(id=uuid.uuid4(),owner_id=source.owner_id,report_id=source.id,test_name='Haemoglobin',
+        value_numeric=Decimal('14.2'),unit='g/dL',date_of_test=date(2024,1,10),
+        source_provenance='Human compared selected measurement with original document')
+    stale=ReportValue(id=uuid.uuid4(),owner_id=source.owner_id,report_id=source.id,test_name='WBC',
+        value_numeric=Decimal('7.2'),unit='g/dL',date_of_test=date(2024,1,10),
+        source_provenance='Legacy OCR',explanation_en='Old explanation')
+    monkeypatch.setattr(ReportRepository,'get_by_id',AsyncMock(return_value=source))
+    monkeypatch.setattr(ReportRepository,'get_values_for_report',AsyncMock(return_value=[stale,approved]))
+    scope=DocumentScope(source.patient_id,source.owner_id)
+    detail=await reports.get_report(source.id,source.owner_id,MagicMock(),scope)
+    assert detail.lab_review_state=='reviewed'
+    assert [v.test_name for v in detail.values]==['Haemoglobin']
+    source.lab_review['decisions']=body(source,decisions=[{'candidate_id':source.lab_drafts[0]['id'],'action':'reject'}]).model_dump(mode='json')
+    detail=await reports.get_report(source.id,source.owner_id,MagicMock(),scope)
+    assert detail.lab_review_state=='reviewed' and detail.values==[]

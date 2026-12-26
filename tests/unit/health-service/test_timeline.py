@@ -43,7 +43,10 @@ def _make_event(
     m.date_of_test = date_of_test
     m.value_numeric = Decimal(str(value_numeric)) if value_numeric is not None else None
     m.value_text = None
-    m.unit = unit
+    m.unit = unit or "g/dL"
+    m.source_provenance = "Human compared selected measurement with original document"
+    for field in ("reference_range_low","reference_range_high","flag","analyte_canonical","concept_id","loinc_code","date_type","date_confidence"):
+        setattr(m,field,None)
     m.source_report_id = uuid.uuid4()
     m.created_at = datetime.now(UTC)
     return m

@@ -49,3 +49,13 @@ within the fetched slice. QA returns at most 50 rows and per-test history at mos
 validated observations in its deterministic newest 1,000-row sample and includes
 bounded_sample, sample_limit and sample_may_be_truncated fields, not an archive
 total. No global archive enumeration or per-row database queries are required.
+
+Readers also compare projected measurement tuples to the validated, approved
+receipt multiset: report values include panel and printed range text, timeline
+events compare their narrower stored column set (known date only). Unexpected
+legacy explanations, canonical metadata, flags, provenance, corrected values,
+extra duplicates or all-reject projections are not exposed. This bounds
+membership of returned rows, not cryptographic authentication of database
+writes or proof that all reviewed observations are still present; an identical
+forged tuple cannot be distinguished from the corresponding approved tuple.
+Missing rows and total-count reconciliation remain separate release gates.

@@ -289,6 +289,9 @@ class TestReportToTimelineE2E:
         mock_event.value_numeric = Decimal("13.5")
         mock_event.value_text = None
         mock_event.unit = "g/dL"
+        mock_event.source_provenance = "Human compared selected measurement with original document"
+        for field in ("reference_range_low","reference_range_high","flag","analyte_canonical","concept_id","loinc_code","date_type","date_confidence"):
+            setattr(mock_event,field,None)
         mock_event.source_report_id = uuid.uuid4()
 
         from services.health_service.care.lab_review import drafts, LabReviewRequest

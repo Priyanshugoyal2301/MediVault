@@ -33,7 +33,7 @@ from ..storage.local_storage import LocalStorage, StorageFullError, DocumentInte
 from ..storage.s3_storage import S3Storage
 from ..care.storage_usage import reserve_upload
 from ..care.lab_review import (LabReviewRequest, candidate, drafts, reviewed_values,
-                               valid_candidate_set, valid_source_sha, reviewed_receipt_valid)
+                               valid_candidate_set, valid_source_sha, reviewed_receipt_valid, validated_clinical_rows)
 from ..care.policy import authorize, audit
 from fastapi.encoders import jsonable_encoder
 
@@ -376,7 +376,7 @@ async def get_report(
 
     stored = await repo.get_values_for_report(report_id, owner_id)
     candidates, review_state = _review_detail(report, stored)
-    values = stored if review_state == "reviewed" else []
+    values = list(validated_clinical_rows(((value, report) for value in stored), "report_id")) if review_state == "reviewed" else []
     return ReportDetailOut(
         id=str(report.id),
         original_filename=report.original_filename,

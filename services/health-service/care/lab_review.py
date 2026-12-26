@@ -1,4 +1,5 @@
 """Explicit human confirmation of source-linked lab candidates, not clinical certification."""
+from collections import Counter
 import math
 import re
 import uuid
@@ -171,35 +172,84 @@ def reviewed_values(body, candidates):
     return result
 
 
-def reviewed_receipt_valid(report):
-    """One complete semantic receipt gate for document, history and QA readers."""
+def receipt_approved_values(report):
+    """Return exact validated approved tuples, or None for an unavailable receipt."""
     if (report.document_kind != "report" or report.storage_path.startswith("demo://")
             or report.parsed_status != "complete" or report.lab_reviewed_at is None
             or not valid_source_sha(report.content_sha256)):
-        return False
+        return None
     receipt = report.lab_review
     if (not isinstance(receipt, dict) or receipt.get("source_sha256") != report.content_sha256
             or not canonical_uuid(receipt.get("reviewer_id")) or not canonical_uuid(receipt.get("patient_id"))
             or (report.patient_id is not None and receipt["patient_id"] != str(report.patient_id))
             or not valid_candidate_set(report.lab_drafts)):
-        return False
+        return None
     try:
         original_decision = LabReviewRequest.model_validate(receipt.get("decisions"))
         if original_decision.source_sha256 != report.content_sha256:
-            return False
-        reviewed_values(original_decision, report.lab_drafts)
+            return None
+        return reviewed_values(original_decision, report.lab_drafts)
     except ValueError:
-        return False
-    return True
+        return None
+
+
+def reviewed_receipt_valid(report):
+    """One complete semantic receipt gate for document, history and QA readers."""
+    return receipt_approved_values(report) is not None
+
+
+_COMMON_PROJECTED = (
+    "test_name", "value_numeric", "value_text", "unit", "date_of_test",
+    "reference_range_low", "reference_range_high", "source_provenance",
+    "analyte_canonical", "concept_id", "loinc_code", "date_type", "date_confidence",
+)
+
+
+def _projection_signature(value, source_id_field):
+    """Compare only the actual projected columns; no approximate numeric match."""
+    if source_id_field == "source_report_id":
+        fields = (*_COMMON_PROJECTED, "flag")
+    elif source_id_field == "report_id":
+        fields = (*_COMMON_PROJECTED, "panel", "reference_range_text",
+                  "explanation_en", "explanation_hi")
+    else:
+        return None
+    parts = []
+    for field in fields:
+        item = value.get(field) if isinstance(value, dict) else getattr(value, field, None)
+        if item is not None:
+            if field in NUMBERS:
+                if type(item) not in (Decimal, int, float):
+                    return None
+                item = Decimal(str(item))
+                if not item.is_finite():
+                    return None
+            elif field == "date_of_test":
+                if type(item) is not date:
+                    return None
+            elif not isinstance(item, str):
+                return None
+        parts.append(item)
+    return tuple(parts)
 
 
 def validated_clinical_rows(joined, source_id_field):
-    """Validate each bounded joined report once; a corrupt receipt hides all its rows."""
-    valid = {}
+    """Bound each report to its exact approved tuple multiset; no extra stale rows."""
+    allowed = {}
+    emitted_ids = set()
     for row, report in joined:
         if report is None or getattr(row, source_id_field) != report.id or row.owner_id != report.owner_id:
             continue
-        if report.id not in valid:
-            valid[report.id] = reviewed_receipt_valid(report)
-        if valid[report.id]:
+        if report.id not in allowed:
+            accepted = receipt_approved_values(report) or []
+            allowed[report.id] = Counter(
+                _projection_signature(value, source_id_field) for value in accepted
+                if source_id_field != "source_report_id" or value["date_of_test"] is not None
+            )
+        signature = _projection_signature(row, source_id_field)
+        row_id = getattr(row, "id", None)
+        if (signature is not None and isinstance(row_id, uuid.UUID)
+                and row_id not in emitted_ids and allowed[report.id][signature] > 0):
+            allowed[report.id][signature] -= 1
+            emitted_ids.add(row_id)
             yield row
