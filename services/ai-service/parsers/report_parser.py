@@ -302,10 +302,15 @@ class ReportParser:
         # document-global fallback, even when the block is malformed.
         lines = []
         for page in document.pages:
-            for line in re.split(r"\r\n|[\r\n\f]", page.text):
+            parts = re.split(r"(\r\n|[\r\n\f])", page.text)
+            physical = parts[::2]
+            separators = parts[1::2]
+            for i,line in enumerate(physical):
                 if possible_block_start(line):
                     return self._clean_text("\n".join(lines))
                 lines.append(line)
+                if i < len(separators) and separators[i] == "\f":
+                    return self._clean_text("\n".join(lines))
         return self._clean_text("\n".join(lines))
 
     def _block_rows(self, block: ExplicitBlock) -> list[tuple[ParsedValue, str | None]]:
@@ -375,6 +380,14 @@ class ReportParser:
                 lines[block.start_line:block.end_line] = ["[internal block boundary]"] + [""]*(block.end_line-block.start_line-1)
                 position=offset+sum(len(line)+1 for line in lines[:block.start_line])
                 extra_rows.extend((position,row,raw) for row,raw in self._block_rows(block))
+            # A raw form-feed is an internal barrier, NOT an invented
+            # physical page record. Preserve its reset location after masking.
+            separators = re.split(r"(\r\n|[\r\n\f])", page.text)[1::2]
+            position=offset
+            for i,line in enumerate(lines):
+                position+=len(line)+1
+                if i<len(separators) and separators[i]=="\f":
+                    breaks.add(position)
             piece="\n".join(lines)
             pieces.append(piece)
             offset += len(piece)+1

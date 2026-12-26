@@ -168,6 +168,12 @@ def possible_block_start(line: str) -> bool:
     """A conservative header-scan stop, not a positive block recognition."""
     if _ANALYTE.fullmatch(line):
         return True
+    # Even unsupported/malformed vertical or transposed fields signal that
+    # any following Test Date may be block-local. Explicit Result Date is
+    # a distinct semantic header, not a Result field.
+    if re.match(r"^[ \t|]*(?:Result(?![ \t]+Date(?=[ \t:|=]|$))|Reading|Unit|Units|Interval)"
+                r"(?=[ \t:|=]|$)", line, re.IGNORECASE):
+        return True
     cleaned = _clean_cell(line)
     if cleaned and _exact_label(cleaned):
         return True
@@ -181,4 +187,4 @@ def possible_block_start(line: str) -> bool:
     # A collapsed whitespace table is unsupported; a known label after
     # 'Test' still stops document-wide date inference, not column parsing.
     prefix = re.match(r"^[ \t]*Test[ \t]+(.+)$",line,re.IGNORECASE)
-    return bool(prefix and any(p.label_pattern.match(prefix[1]) for p in ALL_PATTERNS))
+    return bool(prefix and not re.match(r"(?:date|only)(?=[ \t:|=]|$)", prefix[1], re.IGNORECASE))

@@ -205,3 +205,39 @@ def test_explicit_global_header_before_block_stays_for_ordinary_only():
     rows=parse("Test Date: 2025-01-01\n"+VERTICAL+
                "\nTest Date: 2025-02-09\nUrea 31 mg/dL 15-44")
     assert [r.date_of_test for r in rows]==["2025-02-09","2025-01-01"]
+
+
+@pytest.mark.parametrize("bad",[
+    "Creatinine Clearance\nResult: 89\nUnit: mL/min\nInterval: 1-100\nTest Date: 2024-09-23",
+    "Unknown marker\nResult: 89\nUnits: mL/min\nInterval: 1-100\nTest Date: 2024-09-23",
+    "Test Unknown marker\nReading 89\nUnit mL/min\nInterval 1-100\nTest Date: 2024-09-23",
+    "Unknown marker\nReading | 89\nUnit | mL/min\nInterval | 1-100\nTest Date: 2024-09-23",
+])
+def test_unknown_or_malformed_block_fields_stop_document_date_fallback(bad):
+    row,=parse(bad+"\nSodium 141 mmol/L")
+    assert row.test_name=="Sodium" and row.date_of_test is None
+    assert row.value_numeric==Decimal("141")
+
+
+def test_split_unknown_block_has_no_later_global_date_leak():
+    row,=parse("Creatinine Clearance\nResult: 89","Unit: mL/min\nInterval: 1-100\nTest Date: 2024-09-23\nSodium 141 mmol/L")
+    assert row.test_name=="Sodium" and row.date_of_test is None
+
+
+def test_valid_earlier_result_date_header_is_not_mistaken_for_block_field():
+    row,=parse("Result Date: 2024-09-22\nUnknown marker\nResult: 89\nTest Date: 2024-09-23\nSodium 141 mmol/L")
+    assert row.date_of_test=="2024-09-22" and row.date_type=="result"
+
+
+def test_formfeed_ledger_boundary_resets_only_context_fresh_header_restarts():
+    header="Measurement Test date Result Unit Interval\n"
+    rows=parse(header+"Urea 2025-02-01 31 mg/dL 15-44\f"
+               "Albumin 2025-02-02 4.2 g/dL 3-5\n"
+               "Sodium 141 mmol/L\n"+header+"Urea 2025-02-03 33 mg/dL 15-44")
+    assert [r.test_name for r in rows]==["Urea","Sodium","Urea"]
+    assert [r.date_of_test for r in rows]==["2025-02-01",None,"2025-02-03"]
+
+
+def test_formfeed_before_header_cannot_leak_later_date():
+    row,=parse("Fictional cover\fTest Date: 2024-09-23\nSodium 141 mmol/L")
+    assert row.date_of_test is None
