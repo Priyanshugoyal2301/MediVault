@@ -32,26 +32,27 @@ class PanelPattern:
 
 
 def _p(panel: str, name: str, raw: str) -> PanelPattern:
-    return PanelPattern(panel=panel, test_name=name, pattern=re.compile(raw, re.IGNORECASE))
+    return PanelPattern(panel=panel, test_name=name, pattern=re.compile(raw, re.IGNORECASE | re.MULTILINE))
 
 
-# Common sub-patterns
-_NUM = r"(\d+(?:[.,]\d+)?)"   # numeric value (allows comma as decimal separator)
-_UNIT = r"([\w/%µμ]+(?:/[\w]+)*)"  # unit like g/dL, %, IU/L, mmol/L
-# Separators seen on Indian printouts: colon, pipe, equals, dots, tabs
-_SEP = r"[\s:|=\t.]+"
-_REF = r"(?:" + r"[\s(\[]+" + _NUM + r"\s*[-–to]+\s*" + _NUM + r")?"  # optional ref range
+# Keep fields on one physical OCR line. Never capture a suffix of a
+# different analyte or split a malformed numeric token into a valid prefix.
+_NUM = r"([0-9][0-9.,]*)(?![\w.,+-])"
+_REF_LOW = r"([0-9][0-9.,]*)(?![\w.,+])"
+_UNIT = r"([A-Za-zµμ/%][\w/%µμ]*)"
+_SEP = r"[ \t:|=]+"
+_COL = r"[ \t|]"
 
 
 def _build(panel: str, name: str, aliases: list[str]) -> PanelPattern:
-    """Build a PanelPattern matching any of the aliases followed by value/unit/ref."""
+    """Recognize a supported label at the start of a physical table row."""
     alt = "|".join(re.escape(a) for a in aliases)
     raw = (
-        rf"(?:{alt}){_SEP}{_NUM}"          # label : value
-        rf"(?:\s*{_UNIT})?"                 # optional unit
-        + r"(?:\s*[\[(]?\s*"               # optional ref range
-        + _NUM + r"\s*[-–to]+\s*" + _NUM
-        + r"\s*[\])]?)?"
+        rf"^[ \t|]*(?:{alt}){_SEP}{_NUM}"
+        rf"(?:{_COL}+{_UNIT})?"
+        rf"(?:{_COL}*[\[(]?[ \t]*"
+        + _REF_LOW + r"[ \t]*(?:-|–|to)[ \t]*" + _NUM
+        + r"[ \t]*[\])]?)?"
     )
     return _p(panel, name, raw)
 

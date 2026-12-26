@@ -4,15 +4,15 @@ ai-service/parsers/report_parser.py
 Orchestrates OCR → text → structured value extraction.
 Returns a list of ParsedValue dicts that health-service stores in report_values.
 
-Deduplication: if the same test name matches multiple times (e.g. because the
-report repeats header rows), we keep the first match — which is typically the
-actual result row, not a column header.
+Physical rows remain separate. Conflicting repeats are preserved as unresolved
+raw candidates; no first-match substitution of a contradictory value.
 """
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from packages.shared_utils import get_logger
 
@@ -40,6 +40,8 @@ class ParsedValue:
     date_of_test: str | None = None
     date_type: str | None = None
     date_confidence: float | None = None
+    source_row: str | None = None
+    review_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,23 +56,46 @@ class ParsedValue:
             "date_of_test": self.date_of_test,
             "date_type": self.date_type,
             "date_confidence": self.date_confidence,
+            "source_row": self.source_row,
+            "review_reason": self.review_reason,
         }
 
 
-def _to_decimal(raw: str | None) -> Decimal | None:
-    if raw is None:
+NumberFormat = Literal["dot_only", "decimal_dot_grouped", "decimal_comma"]
+
+
+def _to_decimal(raw: str | None, number_format: NumberFormat = "dot_only") -> Decimal | None:
+    """Use an explicit source convention, never infer comma meaning from UI locale.
+
+    Default accepts ordinary dot-decimal tokens only. A comma can represent
+    decimal or grouping punctuation; without an established document convention
+    retaining the original token is safer than inventing a numeric value.
+    """
+    if raw is None or len(raw) > 64:
         return None
-    # Normalise comma-as-decimal-separator (common in some Indian reports)
-    normalised = raw.replace(",", ".")
+    if number_format == "dot_only":
+        valid = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw)
+        normalized = raw
+    elif number_format == "decimal_dot_grouped":
+        valid = re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", raw)
+        normalized = raw.replace(",", "")
+    elif number_format == "decimal_comma":
+        valid = re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+)(?:,[0-9]+)?", raw)
+        normalized = raw.replace(".", "").replace(",", ".")
+    else:
+        raise ValueError("Unsupported source number convention")
+    if not valid:
+        return None
     try:
-        return Decimal(normalised)
+        return Decimal(normalized)
     except InvalidOperation:
         return None
 
 
 class ReportParser:
-    def __init__(self, ocr: OcrBackend) -> None:
+    def __init__(self, ocr: OcrBackend, *, number_format: NumberFormat = "dot_only") -> None:
         self._ocr = ocr
+        self._number_format = number_format
         self.last_document_date: DateCandidate | None = None
 
     def parse(self, file_bytes: bytes, mime_type: str) -> list[ParsedValue]:
@@ -101,47 +126,41 @@ class ReportParser:
         if doc_date is None:
             doc_date = extract_document_date(text)
 
-        seen: set[str] = set()
-        results: list[ParsedValue] = []
+        matches = sorted(
+            ((match.start(), pp, match) for pp in ALL_PATTERNS for match in pp.pattern.finditer(text)),
+            key=lambda item: item[0],
+        )
+        rows: list[tuple[ParsedValue, str]] = []
+        for match_start, pp, match in matches:
+            val_str, unit_str, ref_low_str, ref_high_str = match.groups()
+            val_numeric = _to_decimal(val_str, self._number_format)
+            low = _to_decimal(ref_low_str, self._number_format)
+            high = _to_decimal(ref_high_str, self._number_format)
 
-        for pp in ALL_PATTERNS:
-            match = pp.pattern.search(text)
-            if match is None:
-                continue
+            # Partial/ambiguous/inverted bounds must not imply a normal result.
+            if low is None or high is None or low > high:
+                low = high = None
+            ref_text = f"{ref_low_str}–{ref_high_str}" if ref_low_str and ref_high_str else None
 
-            canonical = pp.test_name
-            if canonical in seen:
-                continue  # keep first match only
-            seen.add(canonical)
-
-            groups = match.groups()
-            # Group layout from _build():
-            # groups[0] = value_numeric string
-            # groups[1] = unit string (optional → None)
-            # groups[2] = ref_low string (optional → None)
-            # groups[3] = ref_high string (optional → None)
-            val_str = groups[0] if len(groups) > 0 else None
-            unit_str = groups[1] if len(groups) > 1 else None
-            ref_low_str = groups[2] if len(groups) > 2 else None
-            ref_high_str = groups[3] if len(groups) > 3 else None
-
-            val_numeric = _to_decimal(val_str)
-
-            ref_text: str | None = None
-            if ref_low_str and ref_high_str:
-                ref_text = f"{ref_low_str}–{ref_high_str}"
-
-            # Representation B: observation-specific date overrides document date
-            match_start = match.start()
-            line_start = text.rfind("\n", 0, match_start)
-            line_start = 0 if line_start == -1 else line_start + 1
+            line_start = text.rfind("\n", 0, match_start) + 1
             line_end = text.find("\n", match.end())
             line_end = len(text) if line_end == -1 else line_end
             line_text = text[line_start:line_end]
-
-            obs_date = extract_line_observation_date(line_text)
-            chosen_date = obs_date or doc_date
-
+            reason = None
+            if val_numeric is None:
+                reason = "ambiguous_or_malformed_number"
+            # Never assign a partial value from an unsupported grouped token
+            # split by whitespace (e.g. "1 200"). A remaining digit or
+            # punctuation directly after parsed fields is not a valid row tail.
+            if re.match(r"[ \t|]*[0-9.,+-]", text[match.end():line_end]):
+                val_numeric = None
+                reason = "unresolved_numeric_row_tail"
+            if len(line_text) > 500:
+                val_numeric = None
+                reason = "source_row_too_long"
+            if reason is None and ref_text is not None and (low is None or high is None):
+                reason = "ambiguous_reference_range"
+            chosen_date = extract_line_observation_date(line_text) or doc_date
             date_iso = chosen_date.date_iso if chosen_date else None
             date_type = (
                 chosen_date.date_type.value
@@ -149,21 +168,53 @@ class ReportParser:
                 else str(chosen_date.date_type) if chosen_date else None
             )
             date_conf = chosen_date.confidence if chosen_date else None
+            rows.append((ParsedValue(
+                test_name=pp.test_name,
+                panel=pp.panel,
+                value_numeric=val_numeric,
+                value_text=val_str if val_numeric is None else None,
+                unit=unit_str,
+                reference_range_low=low,
+                reference_range_high=high,
+                reference_range_text=ref_text,
+                date_of_test=date_iso,
+                date_type=date_type,
+                date_confidence=date_conf,
+                source_row=line_text if len(line_text) <= 500 else None,
+                review_reason=reason,
+            ), val_str))
 
-            results.append(
-                ParsedValue(
-                    test_name=canonical,
-                    panel=pp.panel,
-                    value_numeric=val_numeric,
-                    value_text=val_str if val_numeric is None else None,
-                    unit=unit_str,
-                    reference_range_low=_to_decimal(ref_low_str),
-                    reference_range_high=_to_decimal(ref_high_str),
-                    reference_range_text=ref_text,
-                    date_of_test=date_iso,
-                    date_type=date_type,
-                    date_confidence=date_conf,
-                )
-            )
+        # Preserve all physical rows. Contradictions on the same or unknown
+        # observation date cannot safely select a numeric value. Compare before
+        # clearing any candidate, so every conflicting row is retained.
+        by_test: dict[str, list[int]] = defaultdict(list)
+        for i, (row, _) in enumerate(rows):
+            by_test[row.test_name].append(i)
 
+        def signature(row: ParsedValue) -> tuple[Any, ...]:
+            return (row.value_numeric, row.value_text, row.unit, row.reference_range_text)
+
+        conflicting: set[int] = set()
+        for indexes in by_test.values():
+            dated: dict[str | None, list[int]] = defaultdict(list)
+            for i in indexes:
+                dated[rows[i][0].date_of_test].append(i)
+            # Same-date contradictions (including undocumented dates).
+            for group in dated.values():
+                if len({signature(rows[i][0]) for i in group}) > 1:
+                    conflicting.update(group)
+            # Unknown dates may coincide with any observed date. Do not
+            # silently attach one value to a possibly contradictory date.
+            unknown = dated.get(None, [])
+            if unknown and len({signature(rows[i][0]) for i in indexes}) > 1:
+                unknown_signatures = {signature(rows[i][0]) for i in unknown}
+                conflicting.update(unknown)
+                conflicting.update(i for i in indexes
+                    if len(unknown_signatures) > 1 or signature(rows[i][0]) not in unknown_signatures)
+        for i in conflicting:
+            row, raw = rows[i]
+            row.value_numeric = None
+            row.value_text = raw
+            row.review_reason = "conflicting_repeated_measurement"
+        results = [row for row, _ in rows]
         return results
