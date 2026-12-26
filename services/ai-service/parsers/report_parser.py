@@ -20,21 +20,81 @@ from ..ocr.base import OcrBackend
 from .dates import (
     DateCandidate,
     PRECEDENCE_RANKS,
+    CONFIDENCE_BY_TYPE,
     SemanticDateType,
     extract_dates,
+    parse_date_string,
     select_clinical_date,
     extract_line_observation_date,
 )
 from .patterns import ALL_PATTERNS
 
 _DATE_LABEL = r"(?:sample collection date|specimen collection date|collection date|sample date|specimen date|sample collected on|specimen collected on|test date|date of test|tested(?: on)?|observation date|date of observation|report date|result date|analysis date)"
-_HEADER_DATE = re.compile(r"^[ \t]*" + _DATE_LABEL + r"[ \t]*[:=]?[ \t]*(?:[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[ \t-]+[A-Za-z]{3,9}[ \t-]+[0-9]{4})[ \t]*$", re.IGNORECASE)
+# Header-only label vocabulary. Observation-row date parsing remains separate.
+_HEADER_LABELS = {
+    SemanticDateType.COLLECTION: (
+        "sample collection date", "specimen collection date",
+        "sample coll date", "specimen coll date", "collection date", "coll date",
+        "sample date", "specimen date", "sample collected on", "specimen collected on",
+    ),
+    SemanticDateType.TEST: (
+        "test date", "date of test", "tested on", "tested",
+        "observation date", "date of observation", "analysis date",
+    ),
+    SemanticDateType.RESULT: ("result date",),
+    SemanticDateType.REPORT: ("report date", "report dt"),
+}
+_HEADER_TYPES = {label: kind for kind, labels in _HEADER_LABELS.items() for label in labels}
+_HEADER_LABEL = "(?:" + "|".join(re.escape(label) for label in sorted(_HEADER_TYPES, key=len, reverse=True)) + ")"
+_HEADER_PREFIX = re.compile(_HEADER_LABEL + r"(?=[ \t:=]|$)", re.IGNORECASE)
+_HEADER_VALUE = r"(?:[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[ \t-]+[A-Za-z]{3,9}[ \t-]+[0-9]{4})"
+_HEADER_TIME = r"(?:[ \t]+(?:(?:0?[1-9]|1[0-2]):[0-5][0-9][ \t]*(?:AM|PM)|(?:[01]?[0-9]|2[0-3]):[0-5][0-9]))?"
+_HEADER_SEGMENT = re.compile(
+    r"(?P<label>" + _HEADER_LABEL + r")(?=[ \t:=]|$)[ \t]*(?P<delimiter>[:=])?[ \t]*"
+    r"(?P<date>" + _HEADER_VALUE + r")" + _HEADER_TIME,
+    re.IGNORECASE,
+)
+_HEADER_SEPARATOR = re.compile(r"(?:[ \t]*[|;][ \t]*|[ \t]+)")
 
 
-def _unambiguous_explicit_date(text: str) -> DateCandidate | None:
-    """Select an explicit semantic date only if its highest-precedence tier agrees."""
-    candidates = [c for c in extract_dates(text)
-                  if c.date_type not in {SemanticDateType.ADMINISTRATIVE, SemanticDateType.UNLABELLED}]
+def _header_line_candidates(line: str) -> list[DateCandidate] | None:
+    """Accept only a complete line of explicitly labelled date segments.
+
+    None denotes a malformed or mixed-content header, not a usable prefix.
+    Multiple segments require a delimiter on each label, to avoid treating
+    prose or an observation row as a document-global date.
+    """
+    text = line.strip()
+    pos = 0
+    candidates = []
+    delimiters = []
+    while pos < len(text):
+        match = _HEADER_SEGMENT.match(text, pos)
+        if match is None:
+            return None
+        value = parse_date_string(match["date"])
+        if value is None:
+            return None
+        kind = _HEADER_TYPES[match["label"].lower()]
+        candidates.append(DateCandidate(
+            date_value=value, date_iso=value.isoformat(), date_type=kind,
+            confidence=CONFIDENCE_BY_TYPE[kind], raw_match=match["date"],
+            label_text=match["label"],
+        ))
+        delimiters.append(match["delimiter"])
+        pos = match.end()
+        if pos == len(text):
+            break
+        separator = _HEADER_SEPARATOR.match(text, pos)
+        if separator is None or separator.end() == len(text):
+            return None
+        pos = separator.end()
+    if len(candidates) > 1 and not all(delimiters):
+        return None
+    return candidates
+
+
+def _unambiguous_ranked_date(candidates: list[DateCandidate]) -> DateCandidate | None:
     if not candidates:
         return None
     rank = min(PRECEDENCE_RANKS[c.date_type] for c in candidates)
@@ -42,6 +102,13 @@ def _unambiguous_explicit_date(text: str) -> DateCandidate | None:
     if len({c.date_iso for c in strongest}) != 1:
         return None
     return select_clinical_date(strongest)
+
+
+def _unambiguous_explicit_date(text: str) -> DateCandidate | None:
+    """Select an explicit semantic date only if its highest-precedence tier agrees."""
+    candidates = [c for c in extract_dates(text)
+                  if c.date_type not in {SemanticDateType.ADMINISTRATIVE, SemanticDateType.UNLABELLED}]
+    return _unambiguous_ranked_date(candidates)
 
 logger = get_logger(__name__)
 
@@ -143,16 +210,20 @@ class ReportParser:
 
     @staticmethod
     def _document_header_date(text: str) -> DateCandidate | None:
-        # Only explicitly labelled, stand-alone header lines may provide a
-        # document date. Do not let another measurement's date leak into a
-        # dateless observation. Stop at the first recognized measurement row.
+        # Only complete explicitly labelled header lines (possibly multiple
+        # co-located date segments) can provide a document date. A malformed
+        # header invalidates fallback instead of selecting another field.
+        # Stop at the first recognized measurement row.
         header = []
         for line in text.split("\n"):
             if any(pp.pattern.match(line) for pp in ALL_PATTERNS):
                 break
-            if _HEADER_DATE.fullmatch(line):
-                header.append(line)
-        return _unambiguous_explicit_date("\n".join(header)) if header else None
+            if _HEADER_PREFIX.match(line.lstrip()):
+                candidates = _header_line_candidates(line)
+                if not candidates:
+                    return None
+                header.extend(candidates)
+        return _unambiguous_ranked_date(header)
 
     def _extract_values(
         self, text: str, doc_date: DateCandidate | None = None

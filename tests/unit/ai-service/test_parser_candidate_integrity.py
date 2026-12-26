@@ -224,3 +224,49 @@ def test_equal_precedence_conflicting_header_dates_are_unknown():
 def test_consistent_same_tier_and_distinct_precedence_headers():
     row, = parse("Specimen Date: 09/05/2023\nSample Date: 09/05/2023\nTest Date: 10/05/2023\nWBC: 8100 /uL")
     assert row.date_of_test == "2023-05-09" and row.date_type == "collection"
+
+
+@pytest.mark.parametrize("header", [
+    "Sample Coll Date: 14/01/2024 08:30 AM    Report Dt : 15/01/2024",
+    "Report Dt: 15/01/2024 | Sample Coll Date: 14/01/2024 08:30 AM",
+    "Sample Coll Date=14/01/2024 23:59; Report Dt=15/01/2024",
+    "Sample Coll Date: 14/01/2024; Sample Date: 14/01/2024; Report Dt: 15/01/2024",
+])
+def test_explicit_colocated_header_dates_use_collection_precedence(header):
+    out = parse(header+"\nWBC: 7500 /uL\nTSH: 2.5 uIU/mL Test Date: 16/01/2024")
+    assert [v.date_of_test for v in out] == ["2024-01-14","2024-01-16"]
+    assert [v.date_type for v in out] == ["collection","test"]
+
+
+@pytest.mark.parametrize("bad_header", [
+    "Sample Coll Date: 14/01/2024 08:30 AM Report Dt: 32/01/2024",
+    "Sample Coll Date: 14/01/2024 25:99 AM Report Dt: 15/01/2024",
+    "Sample Coll Date: 14/01/2024 13:30 AM Report Dt: 15/01/2024",
+    "Sample Coll Date: 14/01/2024 Report Dt: 15/01/2024 WBC 7200",
+    "Sample Coll Date: 14/01/2024 Report Dt: 15/01/2024.2",
+    "Sample Coll Date: 14/01/2024Report Dt: 15/01/2024",
+    "Sample Coll Date: 14/01/2024 Report Dt 15/01/2024",
+    "Sample Coll Date 14/01/2024 Report Dt: 15/01/2024",
+    "Sample Coll Date: 14/01/2024 Sample Date: 15/01/2024 Report Dt: 16/01/2024",
+    "Sample Coll Date: 14/01/2024 and Report Dt: 15/01/2024",
+    "Sample Coll Date: 14/01/2024 Report Dt: 15/01/2024;",
+])
+def test_malformed_or_same_tier_conflicting_header_blocks_fallback(bad_header):
+    row, = parse(bad_header+"\nWBC: 7500 /uL")
+    assert row.date_of_test is None and row.date_type is None
+
+
+def test_mixed_header_after_measurement_cannot_supply_document_date():
+    out=parse("WBC: 7500 /uL\nSample Coll Date: 14/01/2024 Report Dt: 15/01/2024\nTSH: 2.5 uIU/mL")
+    assert all(v.date_of_test is None for v in out)
+
+
+def test_prefix_prose_or_row_cannot_spoof_header():
+    out=parse("Note mentions Sample Coll Date: 14/01/2024 Report Dt: 15/01/2024\n"
+              "WBC: 7500 /uL Test Date: 16/01/2024\nTSH: 2.5 uIU/mL")
+    assert [v.date_of_test for v in out] == ["2024-01-16",None]
+
+
+def test_malformed_header_line_invalidates_other_valid_header():
+    row,=parse("Collection Date: 14/01/2024\nReport Dt: 31/02/2024\nWBC: 7500 /uL")
+    assert row.date_of_test is None
