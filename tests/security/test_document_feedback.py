@@ -22,11 +22,11 @@ async def test_parser_without_lab_fields_preserves_review_text(monkeypatch, tmp_
     path = tmp_path/'synthetic.txt'
     path.write_bytes(b'synthetic document')
     monkeypatch.setattr(parse, 'get_quality_checker', lambda: SimpleNamespace(check=lambda *args: SimpleNamespace(ok=True)))
-    monkeypatch.setattr(parse, 'get_document_parser', lambda: SimpleNamespace(parse_as_legacy=lambda *args: []))
+    monkeypatch.setattr(parse, 'get_product_document_parser', lambda: SimpleNamespace(parse_as_legacy=lambda *args: []))
     monkeypatch.setattr(parse, 'read_review_text', AsyncMock(return_value='Fictional prescription text'))
     response = await parse.parse_report(parse.ParseRequest(report_id='synthetic',owner_id='synthetic',
         storage_path=str(path),mime_type='application/pdf',document_kind='report'),None,
-        SimpleNamespace(storage_root=tmp_path,file_encryption_key=''))
+        SimpleNamespace(storage_backend='local',storage_root=tmp_path,file_encryption_key=''))
     assert response.values == []
     assert response.extracted_text == 'Fictional prescription text'
     assert 'no supported lab measurements' in response.processing_note

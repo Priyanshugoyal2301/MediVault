@@ -17,6 +17,17 @@ from .feature_flags import get_feature_flags
 logger = get_logger(__name__)
 
 
+def get_product_document_parser():
+    """Patient-document extraction is local even if research OCR is enabled.
+
+    Return a fresh parser per request. The feature-flagged registry below is
+    retained for offline research with explicitly approved fictional inputs.
+    """
+    from ..adapters.document_parser import RegexDocumentParser
+
+    return RegexDocumentParser()
+
+
 @lru_cache
 def get_document_parser():
     """

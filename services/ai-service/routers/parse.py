@@ -16,7 +16,7 @@ from packages.shared_utils import get_logger
 
 from ..core.config import Settings, get_settings
 from ..core.internal_auth import require_internal_key, resolve_safe_storage_path
-from ..core.registry import get_document_parser, get_normalizer, get_quality_checker
+from ..core.registry import get_product_document_parser, get_normalizer, get_quality_checker
 from ..explainer.explainer import explain
 from packages.shared_utils.document_storage import S3DocumentStore
 
@@ -127,8 +127,8 @@ async def parse_report(
         )
         raise HTTPException(422, detail={"code": "poor_quality"})
 
-    # DocumentParser interface (legacy or Unlimited-OCR+fallback). API response unchanged.
-    parser = get_document_parser()
+    # Patient-document route always uses local OCR; research flags must not authorize egress.
+    parser = get_product_document_parser()
     try:
         parsed_values = await run_in_threadpool(parser.parse_as_legacy, file_bytes, body.mime_type)
     except Exception as exc:  # noqa: BLE001

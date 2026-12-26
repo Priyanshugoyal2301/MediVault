@@ -147,3 +147,28 @@ do not authorize doctors to view other patients.
 
 Record evidence and residual risks per control. A passing unit test suite or a
 document claiming “secure” does not satisfy these gates.
+
+### Local product OCR admission
+
+Patient-document `/parse` processing uses the local Tesseract/regex parser even
+if the separate experimental `USE_UNLIMITED_OCR` registry is enabled. The latter
+is for separately authorized research inputs only, not a product upload backend.
+No research HTTP OCR provider is selected by the product document route.
+
+Each **individual local extraction invocation** rejects empty or larger than
+20 MiB data, unsupported/mismatched image formats, more than 40 PDF pages or image
+frames, more than 20 million raster pixels per page, more than 120 million total
+raster pixels, and more than 100,000 extracted characters (including separators).
+It checks a 90-second monotonic work budget between stages and supplies the
+remaining budget to the Tesseract subprocess calls (at most 15 seconds for
+orientation and 30 seconds for extraction). Image dimensions and planned PDF
+raster dimensions are checked before explicit conversion/rendering.
+
+This is not a hard worker deadline or hazardous-file sandbox: native readers can
+consume time/memory or fail before returning to the next checkpoint. The quality
+checker can be a separate operation; reports without recognized lab rows may
+invoke the local OCR path twice, with separate budgets. Bound the complete job,
+concurrency, pre-processing, native decoders and cleanup in an isolated worker
+before accepting untrusted production documents. Keep the original for human
+review; limits reject rather than silently truncate extracted content. These
+controls do not establish clinical accuracy or regulatory compliance.
