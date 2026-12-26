@@ -174,7 +174,7 @@ def test_ordinary_explicit_ambiguous_pipe_columns_remain_unresolved(line):
     assert row.source_row==line
 
 
-@pytest.mark.parametrize("placeholder", ["H","L","N","Normal","NA","N/A","unknown","nil","none","/"])
+@pytest.mark.parametrize("placeholder", ["H","L","N","Normal","NA","N/A","unknown","nil","none","/","missing"])
 def test_status_or_missing_token_not_an_observed_unit(placeholder):
     row,=parse(f"Albumin 4.2 {placeholder} 3-5")
     assert row.value_numeric is None and row.unit is None
@@ -206,3 +206,22 @@ def test_mixed_date_separators_are_not_an_explicit_valid_ledger_date():
 def test_slash_analyte_unit_token_preserved_when_complete():
     row,=parse("WBC 7100 /uL 4000-10000")
     assert row.value_numeric==Decimal("7100") and row.unit=="/uL"
+
+
+
+def test_dated_missing_placeholder_unit_is_unresolved():
+    row,=parse("Measurement Test date Result Unit Interval\nAlbumin 2025-07-02 4.2 missing 3-5")
+    assert row.value_numeric is None and row.unit is None
+    assert row.value_text=="4.2" and row.review_reason=="missing_unit"
+
+
+@pytest.mark.parametrize(("line","expected"), [
+    ("| Transferrin Saturation | | 31 | % | 15-50 |",["Transferrin Saturation"]),
+    ("| Mean Corpuscular Haemoglobin Concentration | | 33 | g/dL | 30-35 |",["MCHC"]),
+    ("| Creatinine Clearance | | 90 | mL/min | 70-110 |",[]),
+    ("|| Creatinine | 1.1 | mg/dL | 0.5-1.2 |",[]),
+])
+def test_unresolved_pipe_row_requires_exact_complete_analyte_cell(line,expected):
+    rows=parse("Measurement Result Unit Interval\n"+line)
+    assert [v.test_name for v in rows]==expected
+    assert all(v.value_numeric is None and v.review_reason=="ambiguous_or_empty_pipe_cells" for v in rows)

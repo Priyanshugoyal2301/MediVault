@@ -150,7 +150,7 @@ class ParsedValue:
 # Report status/missing markers are not observed laboratory units.
 _UNIT_PLACEHOLDERS = frozenset({
     "h", "l", "n", "high", "low", "normal", "abnormal",
-    "na", "n/a", "n.a.", "unknown", "none", "nil", "null", "not",
+    "na", "n/a", "n.a.", "unknown", "none", "nil", "null", "not", "missing",
     "-", "--", "–", "—", "/",
 })
 
@@ -275,9 +275,16 @@ class ReportParser:
             elif _invalid_pipe_columns(line, 5 if ledger else 4):
                 # A supported label may still be reviewable, but never
                 # assign any value, unit, reference or date from shifted cells.
-                for pp in ALL_PATTERNS:
-                    if pp.label_pattern.match(line):
-                        matches.append((start, pp, None, False))
+                # Only the complete explicit analyte cell can identify an
+                # unresolved row. A prefix alias could mislabel Transferrin
+                # Saturation as Transferrin or Clearance as Creatinine.
+                cells = [cell.strip() for cell in line.strip().split("|")]
+                if cells and not cells[0]:
+                    cells.pop(0)
+                label = cells[0] if cells else ""
+                exact = [pp for pp in ALL_PATTERNS if label and pp.label_pattern.fullmatch(label)]
+                if len(exact) == 1:
+                    matches.append((start, exact[0], None, False))
             elif ledger:
                 dated = [(pp, pp.dated_pattern.match(text, start)) for pp in ALL_PATTERNS]
                 dated = [(pp, match) for pp, match in dated if match is not None]
