@@ -102,7 +102,7 @@ CBC_PATTERNS: list[PanelPattern] = [
     _build(_CBC, "Platelets",        [
         "platelet count", "plt. count", "plt count", "platelets", "plt", "thrombocytes",
     ]),
-    _build(_CBC, "Hematocrit",       ["hematocrit", "haematocrit", "pcv", "packed cell volume"]),
+    _build(_CBC, "Hematocrit",       ["hematocrit", "haematocrit", "hct", "pcv", "packed cell volume"]),
     _build(_CBC, "MCV",              ["mcv", "mean corpuscular volume"]),
     _build(_CBC, "MCH",              ["mch", "mean corpuscular haemoglobin", "mean corpuscular hemoglobin"]),
     _build(_CBC, "MCHC",             ["mchc", "mean corpuscular haemoglobin concentration", "mean corpuscular hemoglobin concentration"]),
@@ -168,6 +168,7 @@ HBA1C_PATTERNS: list[PanelPattern] = [
 # Explicit transcription vocabulary only; no reference ranges, clinical
 # equivalences, broad acronym expansion, or inferred unit conversions.
 CHEMISTRY_PATTERNS: list[PanelPattern] = [
+    _build("Chemistry", "Glucose", ["glucose"]),
     _build("Electrolytes", "Sodium", ["sodium", "serum sodium"]),
     _build("Electrolytes", "Potassium", ["potassium", "serum potassium"]),
     _build("Electrolytes", "Chloride", ["chloride", "serum chloride"]),

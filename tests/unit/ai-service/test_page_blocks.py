@@ -98,7 +98,9 @@ def test_vertical_literal_labels_and_block_only_date():
     VERTICAL+"\nUnit: mg/dL",
     VERTICAL+"\nUnit | mg/dL",
     VERTICAL+"\nTest Date: 2025-02-09\nTest Date: 2025-02-10",
-    VERTICAL.replace("\nUnit","\n\nUnit"),
+    # Blank gaps remain unsupported for bare unlabeled opener; explicit
+    # labeled cards now allow one blank between separately labeled fields.
+    VERTICAL.removeprefix("Analyte: ").replace("\nUnit","\n\nUnit"),
     "Analyte: Unknown protein\nResult: 4.2\nUnit: g/dL\nInterval: 3-5",
     "Analyte: Albumin\nResult: "+"1"*500+"\nUnit: g/dL\nInterval: 3-5",
 ])

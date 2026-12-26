@@ -28,9 +28,9 @@ class ExplicitBlock:
     date_text: str | None = None
 
 
-_FIELD = re.compile(r"^[ \t]*(?P<label>Result|Reading|Unit|Units|Interval|Test Date)[ \t]*:[ \t]*(?P<value>.*)$",re.IGNORECASE)
-_CONTINUATION_FIELD = re.compile(r"^[ \t|]*(?:Reading|Result|Unit|Units|Interval|Test Date)(?=[ \t:|=]|$)", re.IGNORECASE)
-_ANALYTE = re.compile(r"^[ \t]*Analyte[ \t]*:[ \t]*(?P<label>.+)$", re.IGNORECASE)
+_FIELD = re.compile(r"^[ \t]*(?P<label>Result|Reading|Unit|Units|Reference range|Interval|Test Date)[ \t]*:[ \t]*(?P<value>.*)$",re.IGNORECASE)
+_CONTINUATION_FIELD = re.compile(r"^[ \t|]*(?:Reading|Result|Unit|Units|Reference range|Interval|Test Date)(?=[ \t:|=]|$)", re.IGNORECASE)
+_ANALYTE = re.compile(r"^[ \t]*(?:Analyte|Test)[ \t]*:[ \t]*(?P<label>.+)$", re.IGNORECASE)
 _EXPECTED_ROWS = ({"test"}, {"reading", "result"}, {"unit", "units"}, {"interval"})
 _EXPECTED_VERTICAL = ({"result", "reading"}, {"unit", "units"}, {"interval"})
 
@@ -110,8 +110,7 @@ def _vertical(lines: list[str], separators: list[str], start: int) -> ExplicitBl
     end=start+4
     if end>len(lines) or not _adjacent(separators,start,end):
         return None
-    explicit=_ANALYTE.fullmatch(lines[start])
-    label=_clean_cell(explicit["label"] if explicit else lines[start])
+    label=_clean_cell(lines[start])
     pattern=_exact_label(label) if label else None
     if pattern is None:
         return None
@@ -143,6 +142,93 @@ def _vertical(lines: list[str], separators: list[str], start: int) -> ExplicitBl
     return ExplicitBlock(start,end,raw,(BlockCell(pattern,*values),),date_text)
 
 
+_INLINE_RESULT_UNIT = re.compile(
+    r"(?P<result>.+?)[ \t]+Units?[ \t]*:[ \t]*(?P<unit>.+)", re.IGNORECASE
+)
+_FIELD_IN_CELL = re.compile(
+    r"(?:^|[ \t])(?:Result|Reading|Unit|Units|Reference range|Interval|Test Date)[ \t]*:",
+    re.IGNORECASE,
+)
+
+
+def _next_field(lines: list[str], separators: list[str], previous: int, *, max_blanks: int | None = 1) -> int | None:
+    """Advance over at most one blank between explicit fields; never FF."""
+    pos=previous+1
+    blanks=0
+    while pos<len(lines) and _adjacent(separators,pos-1,pos+1):
+        if lines[pos].strip(" \t"):
+            return pos
+        blanks+=1
+        if max_blanks is not None and blanks>max_blanks:
+            return None
+        pos+=1
+    return None
+
+
+def _labeled_card(lines: list[str], separators: list[str], start: int) -> ExplicitBlock | None:
+    opener=_ANALYTE.fullmatch(lines[start])
+    if opener is None:
+        return None
+    label=_clean_cell(opener["label"])
+    pattern=_exact_label(label) if label else None
+    if pattern is None:
+        return None
+    i=_next_field(lines,separators,start)
+    if i is None:
+        return None
+    result=_FIELD.fullmatch(lines[i])
+    if result is None or result["label"].casefold() not in {"result","reading"}:
+        return None
+    value=_clean_cell(result["value"])
+    if value is None:
+        return None
+    compound=_INLINE_RESULT_UNIT.fullmatch(value)
+    if compound:
+        value=_clean_cell(compound["result"])
+        unit=_clean_cell(compound["unit"])
+        if value is None or unit is None:
+            return None
+    else:
+        i=_next_field(lines,separators,i)
+        field=_FIELD.fullmatch(lines[i]) if i is not None else None
+        if field is None or field["label"].casefold() not in {"unit","units"}:
+            return None
+        unit=_clean_cell(field["value"])
+        if unit is None:
+            return None
+    # More than one explicit label inside either cell is ambiguous, not a
+    # second measurement. Other malformed values remain raw draft candidates.
+    if _FIELD_IN_CELL.search(value) or _FIELD_IN_CELL.search(unit):
+        return None
+    i=_next_field(lines,separators,i)
+    field=_FIELD.fullmatch(lines[i]) if i is not None else None
+    if field is None or field["label"].casefold() not in {"interval","reference range"}:
+        return None
+    interval=_clean_cell(field["value"])
+    if interval is None or _FIELD_IN_CELL.search(interval):
+        return None
+    end=i+1
+    date_text=None
+    following=_next_field(lines,separators,i,max_blanks=None)
+    if following is not None:
+        optional=_FIELD.fullmatch(lines[following])
+        if optional and optional["label"].casefold()=="test date":
+            # Do not attach a distant date across a blank run.
+            if following!=_next_field(lines,separators,i):
+                return None
+            date_text=_clean_cell(optional["value"])
+            if date_text is None or _FIELD_IN_CELL.search(date_text):
+                return None
+            end=following+1
+            following=_next_field(lines,separators,following,max_blanks=None)
+        if following is not None and _CONTINUATION_FIELD.match(lines[following]):
+            return None
+    raw=_source(lines,separators,start,end)
+    if len(raw)>500:
+        return None
+    return ExplicitBlock(start,end,raw,(BlockCell(pattern,value,unit,interval),),date_text)
+
+
 def scan_page_blocks(page: PageText) -> tuple[ExplicitBlock, ...]:
     """Recognize only explicit same-page blocks; no flat-text capability."""
     if type(page) is not PageText:
@@ -154,7 +240,7 @@ def scan_page_blocks(page: PageText) -> tuple[ExplicitBlock, ...]:
     blocks=[]
     pos=0
     while pos<len(lines):
-        block=_transposed(lines,separators,pos) or _vertical(lines,separators,pos)
+        block=_transposed(lines,separators,pos) or _labeled_card(lines,separators,pos) or _vertical(lines,separators,pos)
         if block is not None:
             blocks.append(block)
             pos=block.end_line
@@ -166,7 +252,7 @@ def scan_page_blocks(page: PageText) -> tuple[ExplicitBlock, ...]:
 
 def possible_block_start(line: str) -> bool:
     """A conservative header-scan stop, not a positive block recognition."""
-    if re.match(r"^[ \t|]*Analyte(?=[ \t:|=]|$)", line, re.IGNORECASE):
+    if re.match(r"^[ \t|]*Analyte(?=[ \t:|=]|$)", line, re.IGNORECASE) or re.match(r"^[ \t]*Test[ \t]*:",line,re.IGNORECASE):
         return True
     # An empty explicit Test opener is a possible truncated table header,
     # not an ordinary semantic Test Date or TEST ONLY notice.
@@ -175,7 +261,7 @@ def possible_block_start(line: str) -> bool:
     # Even unsupported/malformed vertical or transposed fields signal that
     # any following Test Date may be block-local. Explicit Result Date is
     # a distinct semantic header, not a Result field.
-    if re.match(r"^[ \t|]*(?:Result(?![ \t]+Date(?=[ \t:|=]|$))|Reading|Unit|Units|Interval)"
+    if re.match(r"^[ \t|]*(?:Result(?![ \t]+Date(?=[ \t:|=]|$))|Reading|Unit|Units|Reference range|Interval)"
                 r"(?=[ \t:|=]|$)", line, re.IGNORECASE):
         return True
     cleaned = _clean_cell(line)
